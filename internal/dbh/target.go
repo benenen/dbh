@@ -134,7 +134,7 @@ func inferDriver(target string) (driver, normDSN string, ok bool, err error) {
 			return "mysql", norm, true, nil
 		case "sqlite", "sqlite3":
 			if rest == "" {
-				return "", "", false, fmt.Errorf("sqlite URL must include a database path or :memory:")
+				return "", "", false, fmt.Errorf("sqlite URL must include a database path (or :memory: for in-memory)")
 			}
 			return "sqlite", rest, true, nil
 		case "sqlserver":
