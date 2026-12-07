@@ -53,10 +53,18 @@ func TestTerminalLargeResultSetPager(t *testing.T) {
 	// 40 rows exceeds 20-row terminal height: auto pager opens.
 	pagerView := term.exchange("SELECT * FROM nums ORDER BY id;\r", "dbh results (40 rows")
 	contains(t, pagerView, "row-01")
+	// Keep mouse selection native and let the terminal send arrow keys for wheel scrolling.
+	contains(t, pagerView, "\x1b[?1007s\x1b[?1007h")
+	excludes(t, pagerView, "\x1b[?1000h")
+	excludes(t, pagerView, "\x1b[?1006h")
 	bottomView := term.exchange("G", "row-40")
 	contains(t, bottomView, "id")
 	contains(t, bottomView, "note")
+	term.exchange("\x1b[A", "row-40")
+	scrolled := term.exchange("\x1bOA", "row-39")
+	excludes(t, scrolled, "row-40")
 	afterQuit := term.exchange("q", "demo/main> ")
+	contains(t, afterQuit, "\x1b[?1007r")
 	contains(t, afterQuit, "(40 rows)")
 
 	// \pager off prints directly without opening the pager.

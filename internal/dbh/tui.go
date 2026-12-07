@@ -27,8 +27,6 @@ const (
 	keyCtrlD
 	keyTab
 	keyShiftTab
-	keyMouseUp
-	keyMouseDown
 	keyBackspace
 	keyUp
 	keyDown
@@ -62,8 +60,10 @@ func runAltScreenTUI(m tuiModel) error {
 	}
 	defer func() { _ = term.Restore(inFd, oldState) }()
 
-	_, _ = io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
-	defer func() { _, _ = io.WriteString(os.Stdout, "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l") }()
+	// Alternate scroll lets the terminal send arrow keys for the wheel while
+	// handling mouse selection itself. Save and restore the previous mode.
+	_, _ = io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?25l\x1b[?1007s\x1b[?1007h")
+	defer func() { _, _ = io.WriteString(os.Stdout, "\x1b[?1007r\x1b[?25h\x1b[?1049l") }()
 
 	var mu sync.Mutex
 	draw := func() {
@@ -208,13 +208,6 @@ func parseCSIKey(params string, final byte) (tuiKey, bool) {
 		return tuiKey{kind: keyEnd}, true
 	case 'Z':
 		return tuiKey{kind: keyShiftTab}, true
-	case 'M':
-		if strings.HasPrefix(params, "<64;") {
-			return tuiKey{kind: keyMouseUp}, true
-		}
-		if strings.HasPrefix(params, "<65;") {
-			return tuiKey{kind: keyMouseDown}, true
-		}
 	case '~':
 		code, _, _ := strings.Cut(params, ";")
 		switch code {

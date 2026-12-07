@@ -281,9 +281,9 @@ func TestTablePagerPinnedNoColumn(t *testing.T) {
 }
 
 func TestParseTUIKeysAndWordDeletion(t *testing.T) {
-	// Modified CSI arrow (\x1b[1;5C) -> keyRight, SGR wheel -> keyMouseUp, unknown CSI (\x1b[15~) ignored.
-	keys := parseTUIKeys([]byte("\x1b[1;5C\x1b[<64;10;5M\x1b[15~\x17"))
-	if len(keys) != 3 || keys[0].kind != keyRight || keys[1].kind != keyMouseUp || keys[2].kind != keyCtrlW {
+	// An unknown CSI is ignored between the modified arrow and Ctrl-W.
+	keys := parseTUIKeys([]byte("\x1b[1;5C\x1b[15~\x17"))
+	if len(keys) != 2 || keys[0].kind != keyRight || keys[1].kind != keyCtrlW {
 		t.Fatalf("unexpected keys: %+v", keys)
 	}
 
@@ -348,14 +348,12 @@ func TestTablePagerSearchEscClearAndNarrowClipping(t *testing.T) {
 	}
 }
 
-func TestParseTUIKeysMouseTabAndHistoryDelete(t *testing.T) {
-	keys := parseTUIKeys([]byte("\t\x1b[Z\x04\x1b[<64;10;5M\x1b[<65;10;5M"))
-	if len(keys) != 5 ||
+func TestParseTUIKeysTabAndHistoryDelete(t *testing.T) {
+	keys := parseTUIKeys([]byte("\t\x1b[Z\x04"))
+	if len(keys) != 3 ||
 		keys[0].kind != keyTab ||
 		keys[1].kind != keyShiftTab ||
-		keys[2].kind != keyCtrlD ||
-		keys[3].kind != keyMouseUp ||
-		keys[4].kind != keyMouseDown {
+		keys[2].kind != keyCtrlD {
 		t.Fatalf("unexpected keys: %+v", keys)
 	}
 

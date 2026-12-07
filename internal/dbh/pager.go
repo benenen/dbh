@@ -664,10 +664,6 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		m.xOffset = m.nextColOffset()
 	case keyShiftTab:
 		m.xOffset = m.prevColOffset()
-	case keyMouseUp:
-		m.yOffset -= 3
-	case keyMouseDown:
-		m.yOffset += 3
 	case keyUp:
 		m.yOffset--
 	case keyDown:
@@ -763,9 +759,9 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 	case keyEsc, keyEnter:
 		m.detailOpen = false
 		return false
-	case keyUp, keyMouseUp:
+	case keyUp:
 		m.detailYOffset = max(0, m.detailYOffset-1)
-	case keyDown, keyMouseDown:
+	case keyDown:
 		m.detailYOffset = min(maxOff, m.detailYOffset+1)
 	case keyPgUp:
 		m.detailYOffset = max(0, m.detailYOffset-max(1, m.viewHeight()-1))
@@ -907,7 +903,7 @@ func (m *tablePagerModel) Render() string {
 		}
 		footer = fmt.Sprintf("%s • col +%d • /%s %s • n/N next/prev • Esc clear • q back", pct, m.xOffset, m.query, status)
 	} else {
-		footer = fmt.Sprintf("%s • col +%d • ↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • s save • y copy • q back", pct, m.xOffset)
+		footer = fmt.Sprintf("%s • col +%d • drag to select • ↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • s save • y copy • q back", pct, m.xOffset)
 	}
 	fmt.Fprintf(&b, "\x1b[2m%s\x1b[0m", sliceColumns(footer, 0, m.width))
 	return b.String()
