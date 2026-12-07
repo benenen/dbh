@@ -334,6 +334,10 @@ func isSimpleIdent(s string) bool {
 
 func formatDBMLString(s string) string {
 	if strings.ContainsAny(s, "\n\r") {
+		// In longer runs, escape each quote so none can close the triple string.
+		if strings.Contains(s, "''''") {
+			return "'''" + dbmlString(s) + "'''"
+		}
 		escaped := strings.ReplaceAll(s, `\`, `\\`)
 		escaped = strings.ReplaceAll(escaped, `'''`, `\'''`)
 		if strings.HasSuffix(escaped, "'") {

@@ -201,6 +201,37 @@ func TestGenerateDBMLSpecialCasesRoundTrip(t *testing.T) {
 	}
 }
 
+func FuzzGeneratedDBMLNotesRoundTrip(f *testing.F) {
+	for _, seed := range []string{"", "a quoted 'word'", ".\n'''\n'", "\n''''0", `"quoted" \path`, "多行\r\n注释"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		if len(text) > 128 {
+			return
+		}
+		text = strings.Map(func(r rune) rune {
+			if r < ' ' && r != '\n' && r != '\r' && r != '\t' {
+				return -1
+			}
+			return r
+		}, text)
+		comment := "note: " + text
+		schema := &DBSchema{Tables: []*Table{{
+			Name: "items", Comment: comment,
+			Columns: []*Column{{Name: "id", Type: "int", Comment: comment}},
+		}}}
+		output := GenerateDBML(schema, "sqlite", false)
+		parsed, errs := dbml.Parse(output, dbml.ParseOptions{})
+		if len(errs) != 0 || len(parsed.Tables) != 1 || len(parsed.Tables[0].Fields) != 1 {
+			t.Fatalf("failed to parse generated DBML %q: %v", output, errs)
+		}
+		table := parsed.Tables[0]
+		if table.Note == nil || table.Note.Value != comment || table.Fields[0].Note == nil || table.Fields[0].Note.Value != comment {
+			t.Fatalf("generated DBML did not preserve note %q: %s", comment, output)
+		}
+	})
+}
+
 func TestParseEnumValuesEdgeCases(t *testing.T) {
 	got := parseEnumValues("('a,b','it''s','x\\'y','c')")
 	want := []string{"a,b", "it's", "x'y", "c"}
