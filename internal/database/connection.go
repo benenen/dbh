@@ -66,21 +66,39 @@ type object struct {
 }
 
 func newObject(columns []string, values []any) object {
-	used := make(map[string]bool, len(columns))
+	return object{keys: objectKeys(columns), values: values}
+}
+
+func objectKeys(columns []string) []string {
+	nextSuffix := make(map[string]int, len(columns))
 	for _, column := range columns {
-		used[column] = true
+		nextSuffix[column] = 0
 	}
-	seen := make(map[string]bool, len(columns))
 	keys := make([]string, len(columns))
-	for i, column := range columns {
-		key := column
-		for n := 2; seen[key] || (key != column && used[key]); n++ {
-			key = column + "_" + strconv.Itoa(n)
-		}
-		seen[key] = true
-		keys[i] = key
+	if len(nextSuffix) == len(columns) {
+		copy(keys, columns)
+		return keys
 	}
-	return object{keys: keys, values: values}
+	for i, column := range columns {
+		suffix := nextSuffix[column]
+		if suffix == 0 {
+			keys[i] = column
+			nextSuffix[column] = 2
+			continue
+		}
+		// The final underscore and number identify the original column, so
+		// only its earlier suffixes and the original names can collide.
+		for {
+			key := column + "_" + strconv.Itoa(suffix)
+			suffix++
+			if _, reserved := nextSuffix[key]; !reserved {
+				keys[i] = key
+				nextSuffix[column] = suffix
+				break
+			}
+		}
+	}
+	return keys
 }
 
 func (o object) MarshalJSON() ([]byte, error) {
@@ -191,8 +209,16 @@ func (c *sqlConnection) Close() error {
 
 type sqlRows struct {
 	*sql.Rows
+	jsonKeys       []string
 	binaryCols     []bool
 	binaryColsInit bool
+}
+
+func (r *sqlRows) NextResultSet() bool {
+	r.jsonKeys = nil
+	r.binaryCols = nil
+	r.binaryColsInit = false
+	return r.Rows.NextResultSet()
 }
 
 func (r *sqlRows) isBinaryColumn(i int) bool {
@@ -260,7 +286,10 @@ func (r *sqlRows) Row() (Row, error) {
 			}
 		}
 	}
-	row.Object = newObject(columns, row.Values)
+	if r.jsonKeys == nil {
+		r.jsonKeys = objectKeys(columns)
+	}
+	row.Object = object{keys: r.jsonKeys, values: row.Values}
 	return row, nil
 }
 
