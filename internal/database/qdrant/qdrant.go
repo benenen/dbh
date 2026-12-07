@@ -285,7 +285,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		if err != nil {
 			return nil, err
 		}
-		return newStaticRows([]string{"field", "type", "details"}, fields), nil
+		return database.NewValueRows([]string{"field", "type", "details"}, fields), nil
 	}
 	if strings.HasPrefix(text, internalIndexesPrefix) {
 		table := strings.TrimPrefix(text, internalIndexesPrefix)
@@ -293,7 +293,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		if err != nil {
 			return nil, err
 		}
-		return newStaticRows([]string{"field", "type", "metric"}, indexes), nil
+		return database.NewValueRows([]string{"field", "type", "metric"}, indexes), nil
 	}
 
 	method, path, reqBody, err := parseCommand(text, c.collection)
@@ -399,7 +399,7 @@ func parseResponseRows(body []byte) database.Rows {
 	dec.UseNumber()
 	var parsed any
 	if err := dec.Decode(&parsed); err != nil {
-		return newStaticRows([]string{"response"}, [][]any{{strings.TrimRight(string(body), "\r\n")}})
+		return database.NewValueRows([]string{"response"}, [][]any{{strings.TrimRight(string(body), "\r\n")}})
 	}
 	if m, ok := parsed.(map[string]any); ok {
 		if res, hasRes := m["result"]; hasRes && res != nil {
@@ -423,18 +423,18 @@ func rowsFromValue(val any) database.Rows {
 		return rowsFromJSONArray(v)
 	case map[string]any:
 		compact, _ := json.Marshal(v)
-		return &staticRows{
-			cols: []string{"document"},
-			rows: []database.Row{{Values: []any{string(compact)}, Object: v}},
-		}
+		return database.NewResultRows(
+			[]string{"document"},
+			[]database.Row{{Values: []any{string(compact)}, Object: v}},
+		)
 	default:
-		return newStaticRows([]string{"value"}, [][]any{{v}})
+		return database.NewValueRows([]string{"value"}, [][]any{{v}})
 	}
 }
 
 func rowsFromJSONArray(items []any) database.Rows {
 	if len(items) == 0 {
-		return newStaticRows(nil, nil)
+		return database.NewValueRows(nil, nil)
 	}
 	keySet := map[string]bool{}
 	var objs []map[string]any
@@ -445,7 +445,7 @@ func rowsFromJSONArray(items []any) database.Rows {
 			for i, it := range items {
 				rows[i] = []any{it}
 			}
-			return newStaticRows([]string{"value"}, rows)
+			return database.NewValueRows([]string{"value"}, rows)
 		}
 		objs = append(objs, m)
 		for k := range m {
@@ -465,7 +465,7 @@ func rowsFromJSONArray(items []any) database.Rows {
 		}
 		rows[i] = database.Row{Values: vals, Object: m}
 	}
-	return &staticRows{cols: cols, rows: rows}
+	return database.NewResultRows(cols, rows)
 }
 
 func formatHTTPError(status int, body []byte) error {
@@ -498,35 +498,3 @@ func qdrantConnection(conn database.Connection) (*connection, error) {
 	}
 	return c, nil
 }
-
-type staticRows struct {
-	cols []string
-	rows []database.Row
-	pos  int
-}
-
-func newStaticRows(cols []string, values [][]any) *staticRows {
-	rows := make([]database.Row, len(values))
-	for i, v := range values {
-		rows[i] = database.NewRow(cols, v)
-	}
-	return &staticRows{cols: cols, rows: rows}
-}
-
-func (r *staticRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *staticRows) Next() bool {
-	if r.pos >= len(r.rows) {
-		return false
-	}
-	r.pos++
-	return true
-}
-func (r *staticRows) Row() (database.Row, error) {
-	if r.pos == 0 || r.pos > len(r.rows) {
-		return database.Row{}, fmt.Errorf("no current row")
-	}
-	return r.rows[r.pos-1], nil
-}
-func (r *staticRows) Err() error          { return nil }
-func (r *staticRows) NextResultSet() bool { return false }
-func (r *staticRows) Close() error        { return nil }

@@ -280,7 +280,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		for i, f := range fields {
 			rows[i] = []any{f.name, f.typ}
 		}
-		return newStaticRows([]string{"field", "type"}, rows), nil
+		return database.NewValueRows([]string{"field", "type"}, rows), nil
 	}
 
 	method, path, reqBody, err := parseCommand(text, c.index)
@@ -295,7 +295,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		return nil, formatESError(status, respBody)
 	}
 	if method == http.MethodHead || len(bytes.TrimSpace(respBody)) == 0 {
-		return newStaticRows(nil, nil), nil
+		return database.NewValueRows(nil, nil), nil
 	}
 	return parseResponseRows(respBody), nil
 }
@@ -391,7 +391,7 @@ func parseResponseRows(body []byte) database.Rows {
 	dec.UseNumber()
 	var parsed any
 	if err := dec.Decode(&parsed); err != nil {
-		return newStaticRows([]string{"response"}, [][]any{{strings.TrimRight(string(body), "\r\n")}})
+		return database.NewValueRows([]string{"response"}, [][]any{{strings.TrimRight(string(body), "\r\n")}})
 	}
 
 	switch v := parsed.(type) {
@@ -411,12 +411,12 @@ func parseResponseRows(body []byte) database.Rows {
 			}
 		}
 		compact, _ := json.Marshal(v)
-		return &staticRows{
-			cols: []string{"document"},
-			rows: []database.Row{{Values: []any{string(compact)}, Object: v}},
-		}
+		return database.NewResultRows(
+			[]string{"document"},
+			[]database.Row{{Values: []any{string(compact)}, Object: v}},
+		)
 	default:
-		return newStaticRows([]string{"value"}, [][]any{{v}})
+		return database.NewValueRows([]string{"value"}, [][]any{{v}})
 	}
 }
 
@@ -434,7 +434,7 @@ func rowsFromSearchHits(hits []any) database.Rows {
 			Object: m,
 		})
 	}
-	return &staticRows{cols: cols, rows: rows}
+	return database.NewResultRows(cols, rows)
 }
 
 func rowsFromESSQL(colsRaw, rowsRaw []any) database.Rows {
@@ -456,12 +456,12 @@ func rowsFromESSQL(colsRaw, rowsRaw []any) database.Rows {
 		}
 		rows = append(rows, database.NewRow(cols, vals))
 	}
-	return &staticRows{cols: cols, rows: rows}
+	return database.NewResultRows(cols, rows)
 }
 
 func rowsFromJSONArray(items []any) database.Rows {
 	if len(items) == 0 {
-		return newStaticRows(nil, nil)
+		return database.NewValueRows(nil, nil)
 	}
 	keySet := map[string]bool{}
 	var objs []map[string]any
@@ -472,7 +472,7 @@ func rowsFromJSONArray(items []any) database.Rows {
 			for i, it := range items {
 				rows[i] = []any{it}
 			}
-			return newStaticRows([]string{"value"}, rows)
+			return database.NewValueRows([]string{"value"}, rows)
 		}
 		objs = append(objs, m)
 		for k := range m {
@@ -492,7 +492,7 @@ func rowsFromJSONArray(items []any) database.Rows {
 		}
 		rows[i] = database.Row{Values: vals, Object: m}
 	}
-	return &staticRows{cols: cols, rows: rows}
+	return database.NewResultRows(cols, rows)
 }
 
 func formatESError(status int, body []byte) error {
@@ -529,35 +529,3 @@ func esConnection(conn database.Connection) (*connection, error) {
 	}
 	return c, nil
 }
-
-type staticRows struct {
-	cols []string
-	rows []database.Row
-	pos  int
-}
-
-func newStaticRows(cols []string, values [][]any) *staticRows {
-	rows := make([]database.Row, len(values))
-	for i, v := range values {
-		rows[i] = database.NewRow(cols, v)
-	}
-	return &staticRows{cols: cols, rows: rows}
-}
-
-func (r *staticRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *staticRows) Next() bool {
-	if r.pos >= len(r.rows) {
-		return false
-	}
-	r.pos++
-	return true
-}
-func (r *staticRows) Row() (database.Row, error) {
-	if r.pos == 0 || r.pos > len(r.rows) {
-		return database.Row{}, fmt.Errorf("no current row")
-	}
-	return r.rows[r.pos-1], nil
-}
-func (r *staticRows) Err() error          { return nil }
-func (r *staticRows) NextResultSet() bool { return false }
-func (r *staticRows) Close() error        { return nil }

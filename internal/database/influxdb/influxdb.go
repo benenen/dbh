@@ -271,7 +271,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		if status < 200 || status >= 300 {
 			return nil, formatHTTPError(status, body)
 		}
-		return newStaticRows([]string{"status"}, [][]any{{"ok"}}), nil
+		return database.NewValueRows([]string{"status"}, [][]any{{"ok"}}), nil
 	}
 
 	path := "/api/v2/query"
@@ -339,7 +339,7 @@ func (c *connection) do(ctx context.Context, method, path, contentType, accept s
 func parseAnnotatedCSV(body []byte) (database.Rows, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
-		return newStaticRows(nil, nil), nil
+		return database.NewValueRows(nil, nil), nil
 	}
 	r := csv.NewReader(strings.NewReader(trimmed))
 	r.FieldsPerRecord = -1
@@ -377,7 +377,7 @@ func parseAnnotatedCSV(body []byte) (database.Rows, error) {
 		}
 		values = append(values, vals)
 	}
-	return newStaticRows(cols, values), nil
+	return database.NewValueRows(cols, values), nil
 }
 
 func formatHTTPError(status int, body []byte) error {
@@ -408,35 +408,3 @@ func influxConnection(conn database.Connection) (*connection, error) {
 	}
 	return c, nil
 }
-
-type staticRows struct {
-	cols []string
-	rows []database.Row
-	pos  int
-}
-
-func newStaticRows(cols []string, values [][]any) *staticRows {
-	rows := make([]database.Row, len(values))
-	for i, v := range values {
-		rows[i] = database.NewRow(cols, v)
-	}
-	return &staticRows{cols: cols, rows: rows}
-}
-
-func (r *staticRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *staticRows) Next() bool {
-	if r.pos >= len(r.rows) {
-		return false
-	}
-	r.pos++
-	return true
-}
-func (r *staticRows) Row() (database.Row, error) {
-	if r.pos == 0 || r.pos > len(r.rows) {
-		return database.Row{}, fmt.Errorf("no current row")
-	}
-	return r.rows[r.pos-1], nil
-}
-func (r *staticRows) Err() error          { return nil }
-func (r *staticRows) NextResultSet() bool { return false }
-func (r *staticRows) Close() error        { return nil }

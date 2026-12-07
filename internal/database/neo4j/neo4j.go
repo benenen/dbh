@@ -218,7 +218,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		return nil, fmt.Errorf("neo4j %s: %s", e.Code, e.Message)
 	}
 	if len(resp.Results) == 0 {
-		return newStaticRows(nil, nil), nil
+		return database.NewValueRows(nil, nil), nil
 	}
 	res := resp.Results[0]
 	values := make([][]any, len(res.Data))
@@ -229,7 +229,7 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 		}
 		values[i] = row
 	}
-	return newStaticRows(res.Columns, values), nil
+	return database.NewValueRows(res.Columns, values), nil
 }
 
 func normalizeCell(v any) any {
@@ -295,35 +295,3 @@ func neo4jConnection(conn database.Connection) (*connection, error) {
 	}
 	return c, nil
 }
-
-type staticRows struct {
-	cols []string
-	rows []database.Row
-	pos  int
-}
-
-func newStaticRows(cols []string, values [][]any) *staticRows {
-	rows := make([]database.Row, len(values))
-	for i, v := range values {
-		rows[i] = database.NewRow(cols, v)
-	}
-	return &staticRows{cols: cols, rows: rows}
-}
-
-func (r *staticRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *staticRows) Next() bool {
-	if r.pos >= len(r.rows) {
-		return false
-	}
-	r.pos++
-	return true
-}
-func (r *staticRows) Row() (database.Row, error) {
-	if r.pos == 0 || r.pos > len(r.rows) {
-		return database.Row{}, fmt.Errorf("no current row")
-	}
-	return r.rows[r.pos-1], nil
-}
-func (r *staticRows) Err() error          { return nil }
-func (r *staticRows) NextResultSet() bool { return false }
-func (r *staticRows) Close() error        { return nil }

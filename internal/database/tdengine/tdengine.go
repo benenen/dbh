@@ -308,38 +308,12 @@ func tdConnection(conn database.Connection) (*connection, error) {
 	return c, nil
 }
 
-type staticRows struct {
-	cols []string
-	rows []database.Row
-	pos  int
-}
-
-func newStaticRows(cols []string, values [][]any) *staticRows {
+func newStaticRows(cols []string, values [][]any) database.Rows {
 	rows := make([]database.Row, len(values))
 	for i, v := range values {
 		row := make([]any, len(cols))
-		for j := 0; j < len(cols) && j < len(v); j++ {
-			row[j] = v[j]
-		}
+		copy(row, v)
 		rows[i] = database.NewRow(cols, row)
 	}
-	return &staticRows{cols: cols, rows: rows}
+	return database.NewResultRows(cols, rows)
 }
-
-func (r *staticRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *staticRows) Next() bool {
-	if r.pos >= len(r.rows) {
-		return false
-	}
-	r.pos++
-	return true
-}
-func (r *staticRows) Row() (database.Row, error) {
-	if r.pos == 0 || r.pos > len(r.rows) {
-		return database.Row{}, fmt.Errorf("no current row")
-	}
-	return r.rows[r.pos-1], nil
-}
-func (r *staticRows) Err() error          { return nil }
-func (r *staticRows) NextResultSet() bool { return false }
-func (r *staticRows) Close() error        { return nil }
