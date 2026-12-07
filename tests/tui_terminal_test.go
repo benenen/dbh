@@ -71,13 +71,17 @@ func TestTerminalLargeResultSetPager(t *testing.T) {
 	term.exchange("\\pager off\r", "demo/main> ")
 	direct := term.exchange("SELECT * FROM nums WHERE id <= 30 ORDER BY id;\r", "(30 rows)")
 	excludes(t, direct, "dbh results (30 rows")
+	excludes(t, direct, "\x1b[?1007h")
 	contains(t, direct, "row-30")
 
 	// \pager on opens the pager even for a 1-row result.
 	term.exchange("\\pager on\r", "demo/main> ")
 	forced := term.exchange("SELECT * FROM nums WHERE id = 1;\r", "dbh results (1 rows")
 	contains(t, forced, "row-01")
-	term.exchange("q", "demo/main> ")
+	contains(t, forced, "\x1b[?1007s\x1b[?1007h")
+	excludes(t, forced, "\x1b[?1000h")
+	excludes(t, forced, "\x1b[?1006h")
+	contains(t, term.exchange("q", "demo/main> "), "\x1b[?1007r")
 
 	term.exit("\\q\r")
 }

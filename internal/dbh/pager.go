@@ -2,6 +2,7 @@ package dbh
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -434,8 +436,11 @@ func (m *tablePagerModel) recomputeMatches() {
 			continue
 		}
 		lowerRunes := make([]rune, len(lRunes))
+		singleWidth := uniseg.EastAsianAmbiguousWidth == 1
 		for i, r := range lRunes {
 			lowerRunes[i] = unicode.ToLower(r)
+			// Printable ASCII and box drawing stay one column per rune.
+			singleWidth = singleWidth && (r >= ' ' && r <= '~' || r >= '─' && r <= '╿')
 		}
 		for i := 0; i <= len(lowerRunes)-qLen; {
 			matched := true
@@ -446,8 +451,11 @@ func (m *tablePagerModel) recomputeMatches() {
 				}
 			}
 			if matched {
-				colStart := uniseg.StringWidth(string(lRunes[:i]))
-				colEnd := colStart + uniseg.StringWidth(string(lRunes[i:i+qLen]))
+				colStart, colEnd := i, i+qLen
+				if !singleWidth {
+					colStart = uniseg.StringWidth(string(lRunes[:i]))
+					colEnd = colStart + uniseg.StringWidth(string(lRunes[i:i+qLen]))
+				}
 				m.matches = append(m.matches, pagerMatch{
 					line:     lineIdx,
 					colStart: colStart,
@@ -486,19 +494,18 @@ func (m *tablePagerModel) scrollToMatch(idx int) {
 }
 
 func (m *tablePagerModel) highlightVisibleLine(visible string, lineIdx, startCol int) string {
-	if m.query == "" || len(m.matches) == 0 {
+	// Matches are appended in line order by recomputeMatches.
+	first, found := slices.BinarySearchFunc(m.matches, lineIdx, func(match pagerMatch, line int) int {
+		return cmp.Compare(match.line, line)
+	})
+	if !found {
 		return visible
 	}
-	hasMatch := false
-	for _, match := range m.matches {
-		if match.line == lineIdx {
-			hasMatch = true
-			break
-		}
+	end := first + 1
+	for end < len(m.matches) && m.matches[end].line == lineIdx {
+		end++
 	}
-	if !hasMatch {
-		return visible
-	}
+	lineMatches := m.matches[first:end]
 	var b strings.Builder
 	col := startCol
 	state := 0 // 0=none, 1=other match, 2=active match
@@ -507,12 +514,9 @@ func (m *tablePagerModel) highlightVisibleLine(visible string, lineIdx, startCol
 		cluster := g.Str()
 		cw := uniseg.StringWidth(cluster)
 		nextState := 0
-		for idx, match := range m.matches {
-			if match.line != lineIdx {
-				continue
-			}
+		for idx, match := range lineMatches {
 			if col < match.colEnd && col+cw > match.colStart {
-				if idx == m.matchIdx {
+				if first+idx == m.matchIdx {
 					nextState = 2
 					break
 				}

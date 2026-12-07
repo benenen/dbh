@@ -7,7 +7,37 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rivo/uniseg"
 )
+
+func TestPagerSearchColumnWidths(t *testing.T) {
+	var alphabet []rune
+	for r := ' '; r <= '~'; r++ {
+		alphabet = append(alphabet, r)
+	}
+	for r := '─'; r <= '╿'; r++ {
+		alphabet = append(alphabet, r)
+	}
+	for _, a := range alphabet {
+		for _, b := range alphabet {
+			pair := string([]rune{a, b})
+			if width := uniseg.StringWidth(pair); width != 2 {
+				t.Fatalf("table characters %q occupy %d columns", pair, width)
+			}
+		}
+	}
+	for _, line := range []string{"│ A │ trace │", "│ 界 │ trace │", "│ 👪\ufe0e │ trace │", "│ e\u0301 │ trace │"} {
+		m := newTablePagerModel(line, 1, 1)
+		m.query = "TrAcE"
+		m.recomputeMatches()
+		prefix, _, _ := strings.Cut(line, "trace")
+		start := uniseg.StringWidth(prefix)
+		if len(m.matches) != 1 || m.matches[0] != (pagerMatch{line: 0, colStart: start, colEnd: start + 5}) {
+			t.Fatalf("matches for %q = %+v, want one hit at column %d", line, m.matches, start)
+		}
+	}
+}
 
 type syncBuffer struct {
 	mu  sync.Mutex
