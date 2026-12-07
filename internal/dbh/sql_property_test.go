@@ -110,7 +110,7 @@ func checkSQLLexicalUnits(t *testing.T, payload string) {
 
 func TestDelimiterDirectiveAfterComments(t *testing.T) {
 	const last = "SELECT 3"
-	for _, indent := range []string{"", " \t", "\u00a0", "\r"} {
+	for _, indent := range []string{"", " \t", "\u00a0", "\r", "  \r\t", strings.Repeat(" \t", 2048) + "\u00a0"} {
 		for _, newDelim := range []string{"@", "//", "$$"} {
 			directive := indent + "dElImItEr " + newDelim
 			input := "/* HEADER */\n" + directive + "\nSELECT ';';" + newDelim +

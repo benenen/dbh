@@ -54,14 +54,16 @@ func splitSQLWithDelimiter(input, driver, initialDelimiter string) (statements [
 			i = end
 			continue
 		}
-		// Only revisit preceding comments if this line could change the delimiter.
-		if newDelim, nextPos, ok := parseDelimiterDirective(input, i); ok && stripCommentsSyntax(input[start:i], syntax) == "" {
-			delimiter = newDelim
-			finalDelimiter = newDelim
-			i = nextPos
-			start = nextPos + 1
-			resetCompound()
-			continue
+		// A directive probe returns the same result throughout an indentation run.
+		if i == start || (input[i-1] != ' ' && input[i-1] != '\t') {
+			if newDelim, nextPos, ok := parseDelimiterDirective(input, i); ok && stripCommentsSyntax(input[start:i], syntax) == "" {
+				delimiter = newDelim
+				finalDelimiter = newDelim
+				i = nextPos
+				start = nextPos + 1
+				resetCompound()
+				continue
+			}
 		}
 
 		if delimiter == ";" && (isASCIIAlpha(c) || c == '_') && (i == 0 || !isIdentByte(input[i-1])) {
@@ -126,19 +128,16 @@ func parseDelimiterDirective(input string, pos int) (delim string, endOfLine int
 			return "", 0, false
 		}
 	}
-	lineEnd := pos
-	for lineEnd < len(input) && input[lineEnd] != '\n' {
-		lineEnd++
-	}
-	line := strings.TrimSpace(input[pos:lineEnd])
+	line, _, newline := strings.Cut(input[pos:], "\n")
 	fields := strings.Fields(line)
 	if len(fields) != 2 || !strings.EqualFold(fields[0], "DELIMITER") {
 		return "", 0, false
 	}
-	if lineEnd < len(input) && input[lineEnd] == '\n' {
-		return fields[1], lineEnd, true
+	lineEnd := pos + len(line)
+	if !newline {
+		lineEnd--
 	}
-	return fields[1], lineEnd - 1, true
+	return fields[1], lineEnd, true
 }
 
 func isCompoundHeader(words []string) bool {
