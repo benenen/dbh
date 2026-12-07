@@ -33,10 +33,7 @@ func splitSQLWithDelimiter(input, driver, initialDelimiter string) (statements [
 
 	delimiter := initialDelimiter
 	start := 0
-	quote := byte(0)
-	dollar := ""
-	block := 0
-	line := false
+	var lex sqlLexState
 
 	// Track compound CREATE TRIGGER/PROCEDURE/FUNCTION ... BEGIN ... END blocks
 	// so internal semicolons do not split the statement when delimiter == ";".
@@ -53,105 +50,18 @@ func splitSQLWithDelimiter(input, driver, initialDelimiter string) (statements [
 
 	for i := 0; i < len(input); i++ {
 		c := input[i]
-		if line {
-			if c == '\n' {
-				line = false
-			}
+		if end, consumed := lex.consume(input, i, syntax); consumed {
+			i = end
 			continue
 		}
-		if block > 0 {
-			if syntax.NestedComments && i+1 < len(input) && input[i:i+2] == "/*" {
-				block++
-				i++
-			} else if i+1 < len(input) && input[i:i+2] == "*/" {
-				block--
-				i++
-			}
+		// Only revisit preceding comments if this line could change the delimiter.
+		if newDelim, nextPos, ok := parseDelimiterDirective(input, i); ok && stripCommentsSyntax(input[start:i], syntax) == "" {
+			delimiter = newDelim
+			finalDelimiter = newDelim
+			i = nextPos
+			start = nextPos + 1
+			resetCompound()
 			continue
-		}
-		if dollar != "" {
-			if strings.HasPrefix(input[i:], dollar) {
-				i += len(dollar) - 1
-				dollar = ""
-			}
-			continue
-		}
-		if quote != 0 {
-			if c == '\\' && syntax.BackslashEscapes && quote != ']' && (quote != '`' || syntax.BacktickEscapes) {
-				i++
-				continue
-			}
-			// PostgreSQL E'...' strings support backslash escapes.
-			if c == '\\' && quote == 'e' {
-				i++
-				continue
-			}
-			end := quote
-			if quote == 'e' {
-				end = '\''
-			}
-			if c == end {
-				if i+1 < len(input) && input[i+1] == end {
-					i++
-				} else {
-					quote = 0
-				}
-			}
-			continue
-		}
-		if i+1 < len(input) && input[i:i+2] == "--" && (!syntax.DashCommentNeedsSpace || i+2 == len(input) || unicode.IsSpace(rune(input[i+2]))) {
-			line = true
-			i++
-			continue
-		}
-		if i+1 < len(input) && input[i:i+2] == "//" && syntax.SlashComments {
-			line = true
-			i++
-			continue
-		}
-		if c == '#' && syntax.HashComments {
-			line = true
-			continue
-		}
-		if i+1 < len(input) && input[i:i+2] == "/*" {
-			block = 1
-			i++
-			continue
-		}
-
-		// Handle DELIMITER <token> directive at statement start.
-		if stripCommentsSyntax(input[start:i], syntax) == "" {
-			if newDelim, nextPos, ok := parseDelimiterDirective(input, i); ok {
-				delimiter = newDelim
-				finalDelimiter = newDelim
-				i = nextPos
-				start = nextPos + 1
-				resetCompound()
-				continue
-			}
-		}
-
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			if c == '\'' && syntax.EscapeStringPrefix && i > 0 && (input[i-1] == 'E' || input[i-1] == 'e') && (i == 1 || !isIdentifier(rune(input[i-2]))) {
-				quote = 'e'
-			}
-			continue
-		}
-		if c == '[' && syntax.BracketIdentifiers {
-			quote = ']'
-			continue
-		}
-		if c == '$' && syntax.DollarQuotes && (i == 0 || (!isIdentifier(rune(input[i-1])) && input[i-1] != '$')) {
-			j := i + 1
-			for j < len(input) && (unicode.IsLetter(rune(input[j])) || input[j] == '_' || (j > i+1 && unicode.IsDigit(rune(input[j])))) {
-				j++
-			}
-			if j < len(input) && input[j] == '$' {
-				dollar = input[i : j+1]
-				i = j
-				continue
-			}
 		}
 
 		if delimiter == ";" && (isASCIIAlpha(c) || c == '_') && (i == 0 || !isIdentByte(input[i-1])) {
@@ -199,7 +109,7 @@ func splitSQLWithDelimiter(input, driver, initialDelimiter string) (statements [
 	if start < len(input) {
 		remainder = strings.TrimSpace(input[start:])
 	}
-	if quote != 0 || dollar != "" || block > 0 {
+	if lex.quote != 0 || lex.dollar != "" || lex.block > 0 {
 		err = fmt.Errorf("unterminated SQL string, identifier or comment")
 	}
 	return statements, remainder, finalDelimiter, err
@@ -267,6 +177,103 @@ func isBeginTransactionFollow(rest string) bool {
 	return false
 }
 
+type sqlLexState struct {
+	quote  byte
+	dollar string
+	block  int
+	line   bool
+}
+
+func (s *sqlLexState) consume(input string, i int, syntax database.Syntax) (last int, consumed bool) {
+	c := input[i]
+	if s.line {
+		if c == '\n' {
+			s.line = false
+		}
+		return i, true
+	}
+	if s.block > 0 {
+		if syntax.NestedComments && i+1 < len(input) && input[i:i+2] == "/*" {
+			s.block++
+			i++
+		} else if i+1 < len(input) && input[i:i+2] == "*/" {
+			s.block--
+			i++
+		}
+		return i, true
+	}
+	if s.dollar != "" {
+		if strings.HasPrefix(input[i:], s.dollar) {
+			i += len(s.dollar) - 1
+			s.dollar = ""
+		}
+		return i, true
+	}
+	if s.quote != 0 {
+		if c == '\\' && syntax.BackslashEscapes && s.quote != ']' && (s.quote != '`' || syntax.BacktickEscapes) {
+			i++
+			return i, true
+		}
+		if c == '\\' && s.quote == 'e' {
+			i++
+			return i, true
+		}
+		end := s.quote
+		if s.quote == 'e' {
+			end = '\''
+		}
+		if c == end {
+			if i+1 < len(input) && input[i+1] == end {
+				i++
+			} else {
+				s.quote = 0
+			}
+		}
+		return i, true
+	}
+	if i+1 < len(input) && input[i:i+2] == "--" && (!syntax.DashCommentNeedsSpace || i+2 == len(input) || unicode.IsSpace(rune(input[i+2]))) {
+		s.line = true
+		i++
+		return i, true
+	}
+	if i+1 < len(input) && input[i:i+2] == "//" && syntax.SlashComments {
+		s.line = true
+		i++
+		return i, true
+	}
+	if c == '#' && syntax.HashComments {
+		s.line = true
+		return i, true
+	}
+	if i+1 < len(input) && input[i:i+2] == "/*" {
+		s.block = 1
+		i++
+		return i, true
+	}
+	if c == '\'' || c == '"' || c == '`' {
+		s.quote = c
+		if c == '\'' && syntax.EscapeStringPrefix && i > 0 && (input[i-1] == 'E' || input[i-1] == 'e') && (i == 1 || !isIdentifier(rune(input[i-2]))) {
+			s.quote = 'e'
+		}
+		return i, true
+	}
+	if c == '[' && syntax.BracketIdentifiers {
+		s.quote = ']'
+		return i, true
+	}
+	if c == '$' && syntax.DollarQuotes && (i == 0 || (!isIdentifier(rune(input[i-1])) && input[i-1] != '$')) {
+		j := i + 1
+		for j < len(input) && (unicode.IsLetter(rune(input[j])) || input[j] == '_' || (j > i+1 && unicode.IsDigit(rune(input[j])))) {
+			j++
+		}
+		if j < len(input) && input[j] == '$' {
+			s.dollar = input[i : j+1]
+			return j, true
+		}
+	}
+	return i, false
+}
+
 func secondaryPrompt(input, driver string) string {
 	backend, err := registry.Lookup(driver)
 	if err != nil {
@@ -280,106 +287,17 @@ func secondaryPrompt(input, driver string) string {
 		}
 		return "...> "
 	}
-	quote := byte(0)
-	dollar := ""
-	block := 0
-	line := false
+	var lex sqlLexState
 	for i := 0; i < len(input); i++ {
-		c := input[i]
-		if line {
-			if c == '\n' {
-				line = false
-			}
-			continue
-		}
-		if block > 0 {
-			if syntax.NestedComments && i+1 < len(input) && input[i:i+2] == "/*" {
-				block++
-				i++
-			} else if i+1 < len(input) && input[i:i+2] == "*/" {
-				block--
-				i++
-			}
-			continue
-		}
-		if dollar != "" {
-			if strings.HasPrefix(input[i:], dollar) {
-				i += len(dollar) - 1
-				dollar = ""
-			}
-			continue
-		}
-		if quote != 0 {
-			if c == '\\' && syntax.BackslashEscapes && quote != ']' && (quote != '`' || syntax.BacktickEscapes) {
-				i++
-				continue
-			}
-			if c == '\\' && quote == 'e' {
-				i++
-				continue
-			}
-			end := quote
-			if quote == 'e' {
-				end = '\''
-			}
-			if c == end {
-				if i+1 < len(input) && input[i+1] == end {
-					i++
-				} else {
-					quote = 0
-				}
-			}
-			continue
-		}
-		if i+1 < len(input) && input[i:i+2] == "--" && (!syntax.DashCommentNeedsSpace || i+2 == len(input) || unicode.IsSpace(rune(input[i+2]))) {
-			line = true
-			i++
-			continue
-		}
-		if i+1 < len(input) && input[i:i+2] == "//" && syntax.SlashComments {
-			line = true
-			i++
-			continue
-		}
-		if c == '#' && syntax.HashComments {
-			line = true
-			continue
-		}
-		if i+1 < len(input) && input[i:i+2] == "/*" {
-			block = 1
-			i++
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			if c == '\'' && syntax.EscapeStringPrefix && i > 0 && (input[i-1] == 'E' || input[i-1] == 'e') && (i == 1 || !isIdentifier(rune(input[i-2]))) {
-				quote = 'e'
-			}
-			continue
-		}
-		if c == '[' && syntax.BracketIdentifiers {
-			quote = ']'
-			continue
-		}
-		if c == '$' && syntax.DollarQuotes && (i == 0 || (!isIdentifier(rune(input[i-1])) && input[i-1] != '$')) {
-			j := i + 1
-			for j < len(input) && (unicode.IsLetter(rune(input[j])) || input[j] == '_' || (j > i+1 && unicode.IsDigit(rune(input[j])))) {
-				j++
-			}
-			if j < len(input) && input[j] == '$' {
-				dollar = input[i : j+1]
-				i = j
-				continue
-			}
-		}
+		i, _ = lex.consume(input, i, syntax)
 	}
-	if block > 0 {
+	if lex.block > 0 {
 		return "/*> "
 	}
-	if dollar != "" {
+	if lex.dollar != "" {
 		return "$$> "
 	}
-	switch quote {
+	switch lex.quote {
 	case '\'', 'e':
 		return "'> "
 	case '"':
