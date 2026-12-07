@@ -136,27 +136,38 @@ func TestMilvusDriver(t *testing.T) {
 	}
 }
 
-func TestMilvusDatabasesFallsBackWithoutListEndpoint(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v2/vectordb/collections/list":
-			_, _ = io.WriteString(w, `{"code":0,"data":[]}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+func TestMilvusDatabasesFallbackOnlyForMissingEndpoint(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusUnauthorized, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/vectordb/collections/list":
+					_, _ = io.WriteString(w, `{"code":0,"data":[]}`)
+				case "/v2/vectordb/databases/list":
+					http.Error(w, http.StatusText(status), status)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
 
-	ctx := context.Background()
-	d := Driver{}
-	conn, err := d.Open(ctx, srv.URL+"/analytics", (&net.Dialer{}).DialContext)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	dbs, err := d.Databases(ctx, conn)
-	if err != nil || len(dbs) != 1 || dbs[0] != "analytics" {
-		t.Fatalf("Databases = %v, %v", dbs, err)
+			ctx := context.Background()
+			d := Driver{}
+			for _, name := range []string{"default", "analytics", "workspace_42"} {
+				conn, err := d.Open(ctx, srv.URL+"/"+name, (&net.Dialer{}).DialContext)
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				dbs, err := d.Databases(ctx, conn)
+				_ = conn.Close()
+				if status == http.StatusNotFound {
+					if err != nil || len(dbs) != 1 || dbs[0] != name {
+						t.Fatalf("Databases with %q = %v, %v", name, dbs, err)
+					}
+				} else if err == nil || len(dbs) != 0 {
+					t.Fatalf("Databases with HTTP %d and %q = %v, %v", status, name, dbs, err)
+				}
+			}
+		})
 	}
 }

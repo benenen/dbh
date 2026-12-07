@@ -3,6 +3,7 @@ package dbh
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -224,6 +225,35 @@ func TestJSONOutputKeepsHTMLCharacters(t *testing.T) {
 	if !strings.Contains(out.String(), `"relation":">"`) || !strings.Contains(out.String(), `"evidence":"app/orders.go:7 (GORM foreignKey)"`) {
 		t.Fatalf("relations json = %q", out.String())
 	}
+}
+
+func FuzzQueryJSONPreservesHTML(f *testing.F) {
+	f.Add("a quote: '")
+	f.Add("<tag>&</tag>\n")
+	f.Add("é界🙂")
+	f.Fuzz(func(t *testing.T, suffix string) {
+		if len(suffix) > 128 {
+			return
+		}
+		value := "<>&" + strings.ReplaceAll(strings.ToValidUTF8(suffix, "�"), "\x00", "�")
+		s, err := openSession(context.Background(), Profile{Name: "test", Driver: "sqlite", DSN: ":memory:"}, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		var out bytes.Buffer
+		query := "SELECT '" + strings.ReplaceAll(value, "'", "''") + "' AS html"
+		if err := s.Run(context.Background(), query, "json", &out); err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]string
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result["html"] != value || !strings.Contains(out.String(), `"<>&`) {
+			t.Fatalf("JSON output %q did not preserve %q", out.String(), value)
+		}
+	})
 }
 
 func TestERDInitAndResyncSQLite(t *testing.T) {

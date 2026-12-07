@@ -68,6 +68,18 @@ func TestInferDriver(t *testing.T) {
 	}
 }
 
+func TestSQLiteURLWithoutPathExplainsMemoryOption(t *testing.T) {
+	for _, scheme := range []string{"sqlite", "sqlite3", "SQLITE", "Sqlite3"} {
+		for _, padding := range []string{"", " \n", "\u00a0"} {
+			target := padding + scheme + "://" + padding
+			_, _, matched, err := inferDriver(target)
+			if matched || err == nil || !strings.Contains(err.Error(), ":memory: for in-memory") {
+				t.Fatalf("empty target %q matched=%v, error=%v", target, matched, err)
+			}
+		}
+	}
+}
+
 func TestAdhocDisplayNameRedactsCredentials(t *testing.T) {
 	cases := []struct {
 		driver string

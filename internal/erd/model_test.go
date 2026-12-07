@@ -960,6 +960,39 @@ func TestProjectRootIgnoresStrayGitDir(t *testing.T) {
 	}
 }
 
+func TestProjectRootSelectsNearestRealGitMarker(t *testing.T) {
+	// Each of three levels can be absent, stray, a repo root, or a worktree.
+	for layout := 0; layout < 64; layout++ {
+		root := t.TempDir()
+		initGitDir(t, root)
+		path, want := root, root
+		for level := range 3 {
+			path = filepath.Join(path, "nested")
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(path, ".git")
+			switch (layout >> (level * 2)) & 3 {
+			case 1:
+				if err := os.Mkdir(marker, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			case 2:
+				initGitDir(t, path)
+				want = path
+			case 3:
+				if err := os.WriteFile(marker, []byte("gitdir: /elsewhere\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				want = path
+			}
+		}
+		if got, err := ProjectRoot(path); err != nil || got != want {
+			t.Fatalf("layout %d: ProjectRoot = %q, %v, want %q", layout, got, err, want)
+		}
+	}
+}
+
 func TestRefEvidenceDirective(t *testing.T) {
 	schema := `Table t {
   id integer [pk]

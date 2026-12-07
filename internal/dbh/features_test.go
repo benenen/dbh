@@ -294,18 +294,21 @@ func TestConnectionDiagnosticsDoNotExposeSecrets(t *testing.T) {
 	<-done
 }
 
-func TestDiagnosticStagePort401(t *testing.T) {
-	netErr := &net.OpError{
-		Op:   "dial",
-		Net:  "tcp",
-		Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40123},
-		Err:  fmt.Errorf("connect: connection refused"),
-	}
-	if stage := diagnosticStage(netErr); stage != "Network" {
-		t.Fatalf("diagnosticStage(port 40123 OpError) = %q, want Network", stage)
-	}
-	if reason := diagnosticReason(netErr); !strings.Contains(reason, "connection refused") {
-		t.Fatalf("diagnosticReason(port 40123 OpError) = %q", reason)
+func TestNetworkDiagnosticsForEveryPort(t *testing.T) {
+	refused := fmt.Errorf("connect: connection refused")
+	for port := 1; port <= 65535; port++ {
+		netErr := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
+			Err:  refused,
+		}
+		if stage := diagnosticStage(netErr); stage != "Network" {
+			t.Fatalf("diagnosticStage(port %d) = %q, want Network", port, stage)
+		}
+		if reason := diagnosticReason(netErr); !strings.Contains(reason, "connection refused") {
+			t.Fatalf("diagnosticReason(port %d) = %q", port, reason)
+		}
 	}
 	authErr := fmt.Errorf("elasticsearch returned status 401")
 	if stage := diagnosticStage(authErr); stage != "Authentication" {

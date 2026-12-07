@@ -3,14 +3,44 @@ package clickhouse
 import (
 	"context"
 	"errors"
-	"github.com/benenen/dbh/internal/database"
+	"strings"
 	"testing"
+
+	"github.com/benenen/dbh/internal/database"
 )
 
 type recordingConnection struct {
 	database.Connection
 	queries, execs int
 	err            error
+}
+
+func FuzzQueryDispatchAfterNestedComments(f *testing.F) {
+	f.Add(uint8(2), true)
+	f.Add(uint8(4), false)
+	f.Fuzz(func(t *testing.T, depth uint8, write bool) {
+		n := int(depth%32) + 1
+		query := strings.Repeat("/* outer ", n) + strings.Repeat(" ; */ ", n)
+		inner := &recordingConnection{}
+		conn := &connection{inner}
+		wantReads, wantWrites := 1, 0
+		if write {
+			query += "INSERT INTO t VALUES (1)"
+			wantReads, wantWrites = 0, 1
+		} else {
+			query += "SELECT 1"
+		}
+		rows, err := conn.Query(context.Background(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if inner.queries != wantReads || inner.execs != wantWrites {
+			t.Fatalf("depth %d, write %v: executed %d reads and %d writes", n, write, inner.queries, inner.execs)
+		}
+	})
 }
 
 func (c *recordingConnection) Query(context.Context, string, ...any) (database.Rows, error) {

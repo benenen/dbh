@@ -58,7 +58,9 @@ func TestTerminalCursorReportDoesNotBlockInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
-	term.exchange("\x1b[1;7RSELECT 42 AS value;\r", "{\"value\":42}")
+	for i, reports := range []string{"\x1b[1;7R", "\x1b[24;100R", "\x1b[1;1R\x1b[23;99R"} {
+		term.exchange(fmt.Sprintf("%sSELECT %d AS value;\r", reports, i), fmt.Sprintf(`{"value":%d}`, i))
+	}
 	term.exchange("\x03", "demo/main> ")
 	term.exit("\\q\r")
 }
@@ -205,20 +207,23 @@ func TestTerminalLongCandidateListKeepsInputVisible(t *testing.T) {
 	}
 	f.sql(ddl.String(), "--no-history")
 	term := f.terminal()
-	term.exchange(`\describe re`, "more completion rows")
-	screen := newScreen(t, 0)
-	screen.feed(term.transcript)
-	equal(t, screen.line(screen.y), `demo/main> \describe re`)
-	rows := 0
-	for y := range screen.rows {
-		if strings.Contains(screen.line(y), "report_table_") {
-			rows++
+	for _, prefix := range []string{"re", "report_table_", "table"} {
+		input := `\describe ` + prefix
+		term.exchange(input, "more completion rows")
+		screen := newScreen(t, 0)
+		screen.feed(term.transcript)
+		equal(t, screen.line(screen.y), "demo/main> "+input)
+		rows := 0
+		for y := range screen.rows {
+			if y != screen.y && strings.Contains(screen.line(y), "report_table_") {
+				rows++
+			}
 		}
+		if rows == 0 || rows > len(screen.rows)/2 {
+			t.Fatalf("candidate rows for %q = %d, want 1..%d", input, rows, len(screen.rows)/2)
+		}
+		term.exchange("\x03", "demo/main> ")
 	}
-	if rows == 0 || rows > len(screen.rows)/2 {
-		t.Fatalf("candidate rows = %d, want 1..%d", rows, len(screen.rows)/2)
-	}
-	term.exchange("\x03", "demo/main> ")
 	term.exit("\\q\r")
 }
 

@@ -26,16 +26,6 @@ func TestOpenInvalidDSN(t *testing.T) {
 	}
 }
 
-func TestParseConfigDatabaseOverride(t *testing.T) {
-	cfg, err := parseConfig("sqlserver://sa:pass@localhost:1433?database=master", "dbh_test")
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
-	}
-	if cfg.Database != "dbh_test" {
-		t.Fatalf("Database = %q, want dbh_test", cfg.Database)
-	}
-}
-
 func TestParseConfigOverridesDatabase(t *testing.T) {
 	cases := []struct {
 		name string
@@ -46,12 +36,18 @@ func TestParseConfigOverridesDatabase(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := parseConfig(tc.dsn, "dbh_test")
-			if err != nil {
-				t.Fatalf("parseConfig: %v", err)
-			}
-			if cfg.Database != "dbh_test" {
-				t.Fatalf("Database = %q, want dbh_test", cfg.Database)
+			for _, name := range []string{"dbh_test", "另一个库", "name with spaces", "a;b", ""} {
+				cfg, err := parseConfig(tc.dsn, name)
+				if err != nil {
+					t.Fatalf("parseConfig: %v", err)
+				}
+				want := name
+				if want == "" {
+					want = "master"
+				}
+				if cfg.Database != want {
+					t.Fatalf("Database = %q, want %q", cfg.Database, want)
+				}
 			}
 		})
 	}
