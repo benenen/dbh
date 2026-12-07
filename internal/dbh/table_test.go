@@ -2,11 +2,51 @@ package dbh
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/rivo/uniseg"
 )
+
+func TestFitTableWidthsPreservesWidestFirstTies(t *testing.T) {
+	var check func([]int, int)
+	check = func(natural []int, depth int) {
+		for width := 0; width <= 46; width++ {
+			want := slices.Clone(natural)
+			minimum := 1
+			for i := range want {
+				want[i] = min(want[i], max(2, width-4))
+				minimum += min(2, want[i]) + 3
+			}
+			for minimum <= width {
+				total, widest := 1, -1
+				for i, col := range want {
+					total += col + 3
+					if col > 2 && (widest < 0 || col > want[widest]) {
+						widest = i
+					}
+				}
+				if total <= width || widest < 0 {
+					break
+				}
+				want[widest]--
+			}
+			got := slices.Clone(natural)
+			fitTableWidths(got, width)
+			if !slices.Equal(got, want) {
+				t.Fatalf("widths %v at %d: got %v, want %v", natural, width, got, want)
+			}
+		}
+		if depth == 0 {
+			return
+		}
+		for w := 1; w <= 8; w++ {
+			check(append(natural, w), depth-1)
+		}
+	}
+	check(nil, 4)
+}
 
 func TestTableSeparatesMultilineRecords(t *testing.T) {
 	var out bytes.Buffer

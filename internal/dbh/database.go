@@ -291,6 +291,13 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 			csvOut.Flush()
 		}
 	}()
+	renderBatch := func(columns []string, rows [][]string) error {
+		width := tableWidth(out)
+		if s.Expanded {
+			return renderExpandedTable(out, columns, rows, width)
+		}
+		return renderTable(out, columns, rows, width)
+	}
 	for {
 		cols, err := rows.Columns()
 		if err != nil {
@@ -371,14 +378,8 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 						}
 					}
 					beforeOutput()
-					var renderErr error
-					if s.Expanded {
-						renderErr = renderExpandedTable(out, cols, tableRows, tableWidth(out))
-					} else {
-						renderErr = renderTable(out, cols, tableRows, tableWidth(out))
-					}
-					if renderErr != nil {
-						return renderErr
+					if err := renderBatch(cols, tableRows); err != nil {
+						return err
 					}
 					tableRows = nil
 				}
@@ -425,14 +426,8 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 					}
 				}
 				if !paged && (len(tableRows) > 0 || count == 0) {
-					var renderErr error
-					if s.Expanded {
-						renderErr = renderExpandedTable(out, cols, tableRows, tableWidth(out))
-					} else {
-						renderErr = renderTable(out, cols, tableRows, tableWidth(out))
-					}
-					if renderErr != nil {
-						return renderErr
+					if err := renderBatch(cols, tableRows); err != nil {
+						return err
 					}
 				}
 				if _, err := fmt.Fprintf(out, "(%d rows)\n", count); err != nil {
