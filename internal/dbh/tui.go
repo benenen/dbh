@@ -36,6 +36,7 @@ const (
 	keyPgDown
 	keyHome
 	keyEnd
+	keyF5
 )
 
 type tuiKey struct {
@@ -219,6 +220,8 @@ func parseCSIKey(params string, final byte) (tuiKey, bool) {
 			return tuiKey{kind: keyPgUp}, true
 		case "6":
 			return tuiKey{kind: keyPgDown}, true
+		case "15":
+			return tuiKey{kind: keyF5}, true
 		}
 	}
 	return tuiKey{}, false

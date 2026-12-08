@@ -88,6 +88,7 @@ type tablePagerModel struct {
 	headerLines    int
 	pinnedColWidth int
 	maxWidth       int
+	table          string
 	rows           int
 	cols           int
 	elapsed        time.Duration
@@ -115,6 +116,7 @@ type tablePagerModel struct {
 	savePath       string
 	statusMsg      string
 	copyFn         func(string) error
+	refreshFn      func() (pagerSnapshot, error)
 }
 
 func newTablePagerModel(content string, rows, cols int) *tablePagerModel {
@@ -544,6 +546,41 @@ func (m *tablePagerModel) highlightVisibleLine(visible string, lineIdx, startCol
 	return b.String()
 }
 
+func (m *tablePagerModel) refreshData() {
+	if m.refreshFn == nil {
+		m.statusMsg = "Refresh unavailable for this query"
+		return
+	}
+	snap, err := m.refreshFn()
+	if err != nil {
+		m.statusMsg = "Refresh failed: " + err.Error()
+		return
+	}
+	prevY, prevX := m.yOffset, m.xOffset
+	prevDetailRow, prevDetailY := m.detailRow, m.detailYOffset
+	m.cols = len(snap.columns)
+	m.elapsed = snap.elapsed
+	m.hasElapsed = true
+	m.truncated = snap.truncated
+	m.setSourceData(snap.columns, snap.rows)
+	m.rebuildFilteredTable()
+	m.yOffset = prevY
+	m.xOffset = prevX
+	m.clamp()
+	if m.detailOpen {
+		if len(m.filteredIdx) == 0 {
+			m.detailOpen = false
+			m.detailRow = 0
+			m.detailYOffset = 0
+		} else {
+			m.detailRow = min(prevDetailRow, len(m.filteredIdx)-1)
+			maxOff := max(0, len(m.detailLines())-m.viewHeight())
+			m.detailYOffset = min(prevDetailY, maxOff)
+		}
+	}
+	m.statusMsg = fmt.Sprintf("Refreshed (%d rows • %s)", len(snap.rows), snap.elapsed.Round(time.Microsecond))
+}
+
 func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 	if !m.searching && !m.filtering && !m.saving {
 		m.statusMsg = ""
@@ -684,6 +721,9 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		m.yOffset = 0
 	case keyEnd:
 		m.yOffset = m.maxYOffset()
+	case keyF5:
+		m.refreshData()
+		return false
 	case keyRune:
 		switch k.r {
 		case 'q', 'Q':
@@ -781,6 +821,9 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 			m.detailRow++
 			m.detailYOffset = 0
 		}
+	case keyF5:
+		m.refreshData()
+		return false
 	case keyRune:
 		switch k.r {
 		case 'q', 'Q', 'v':
@@ -813,7 +856,11 @@ func (m *tablePagerModel) renderDetail() string {
 	if m.detailRow >= 0 && m.detailRow < len(m.filteredIdx) {
 		origNo = m.filteredIdx[m.detailRow] + 1
 	}
-	header := fmt.Sprintf("Row %d (%d/%d) • %d cols", origNo, m.detailRow+1, len(m.filteredIdx), len(m.rawCols))
+	header := fmt.Sprintf("Row %d (%d/%d)", origNo, m.detailRow+1, len(m.filteredIdx))
+	if m.table != "" {
+		header += " • " + m.table
+	}
+	header += fmt.Sprintf(" • %d cols", len(m.rawCols))
 	fmt.Fprintf(&b, "\x1b[1;36m%s\x1b[0m\n", sliceColumns(header, 0, m.width))
 	lines := m.detailLines()
 	vh := m.viewHeight()
@@ -828,6 +875,9 @@ func (m *tablePagerModel) renderDetail() string {
 		b.WriteByte('\n')
 	}
 	footer := "↑↓/jk scroll • ←→/hl prev/next row • y copy • Esc/Enter/q back"
+	if m.refreshFn != nil {
+		footer = "↑↓/jk scroll • ←→/hl prev/next row • y copy • F5 refresh • Esc/Enter/q back"
+	}
 	if m.statusMsg != "" {
 		footer = m.statusMsg + " • " + footer
 	}
@@ -840,18 +890,19 @@ func (m *tablePagerModel) Render() string {
 		return m.renderDetail()
 	}
 	var b strings.Builder
-	var header string
-	if m.hasElapsed {
-		header = fmt.Sprintf("dbh results (%d rows × %d cols) • Time: %s; %d rows returned",
-			m.rows, m.cols, m.elapsed.Round(time.Microsecond), m.rows)
-	} else {
-		header = fmt.Sprintf("dbh results (%d rows × %d cols)", m.rows, m.cols)
+	header := fmt.Sprintf("dbh results (%d rows × %d cols)", m.rows, m.cols)
+	if m.table != "" {
+		header += " • " + m.table
 	}
 	if m.filterQuery != "" {
 		header += fmt.Sprintf(" • filter:%q", m.filterQuery)
 	}
 	if m.truncated {
 		header += " • truncated"
+	}
+	if m.hasElapsed {
+		header += fmt.Sprintf(" • Time: %s; %d rows returned",
+			m.elapsed.Round(time.Microsecond), m.rows)
 	}
 	fmt.Fprintf(&b, "\x1b[1;36m%s\x1b[0m\n", sliceColumns(header, 0, m.width))
 	vh := m.viewHeight()
@@ -907,7 +958,11 @@ func (m *tablePagerModel) Render() string {
 		}
 		footer = fmt.Sprintf("%s • col +%d • /%s %s • n/N next/prev • Esc clear • q back", pct, m.xOffset, m.query, status)
 	} else {
-		footer = fmt.Sprintf("%s • col +%d • drag to select • ↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • s save • y copy • q back", pct, m.xOffset)
+		refreshHint := ""
+		if m.refreshFn != nil {
+			refreshHint = "F5 refresh • "
+		}
+		footer = fmt.Sprintf("%s • col +%d • %s↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • s save • y copy • drag to select • q back", pct, m.xOffset, refreshHint)
 	}
 	fmt.Fprintf(&b, "\x1b[2m%s\x1b[0m", sliceColumns(footer, 0, m.width))
 	return b.String()
@@ -939,18 +994,20 @@ func prependRowNumbers(columns []string, rows [][]string) ([]string, [][]string)
 
 // runTablePager opens an interactive scrollable viewport for wide or tall table
 // results, preserving horizontal width without forced column wrapping.
-func runTablePager(columns []string, rows [][]string, elapsed time.Duration, truncated bool) error {
-	numberedCols, numberedRows := prependRowNumbers(columns, rows)
+func runTablePager(req pagerRequest) error {
+	numberedCols, numberedRows := prependRowNumbers(req.columns, req.rows)
 	var buf bytes.Buffer
 	width := max(tableNaturalWidth(numberedCols, numberedRows), 80)
 	if err := renderTable(&buf, numberedCols, numberedRows, width); err != nil {
 		return err
 	}
-	m := newTablePagerModel(buf.String(), len(rows), len(columns))
+	m := newTablePagerModel(buf.String(), len(req.rows), len(req.columns))
 	m.pinFirstColumn()
-	m.setSourceData(columns, rows)
-	m.elapsed = elapsed
+	m.setSourceData(req.columns, req.rows)
+	m.table = req.table
+	m.elapsed = req.elapsed
 	m.hasElapsed = true
-	m.truncated = truncated
+	m.truncated = req.truncated
+	m.refreshFn = req.refresh
 	return runAltScreenTUI(m)
 }

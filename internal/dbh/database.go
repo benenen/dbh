@@ -2,6 +2,7 @@ package dbh
 
 import (
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,22 @@ import (
 	"github.com/benenen/dbh/internal/database/proxy"
 	"github.com/benenen/dbh/internal/database/registry"
 )
+
+type pagerSnapshot struct {
+	columns   []string
+	rows      [][]string
+	elapsed   time.Duration
+	truncated bool
+}
+
+type pagerRequest struct {
+	table     string
+	columns   []string
+	rows      [][]string
+	elapsed   time.Duration
+	truncated bool
+	refresh   func() (pagerSnapshot, error)
+}
 
 type Session struct {
 	Conn            database.Connection
@@ -33,7 +50,7 @@ type Session struct {
 	CurrentDatabase string
 	AuditStore      *Store
 	BeforeOutput    func()
-	Pager           func(columns []string, rows [][]string, elapsed time.Duration, truncated bool) (bool, error)
+	Pager           func(req pagerRequest) (bool, error)
 	backend         database.Driver
 	dsn             string
 	proxies         []string
@@ -119,12 +136,20 @@ func (s *Session) Close() {
 	s.closeProxy()
 }
 
+type closedConnection struct{}
+
+func (closedConnection) Query(context.Context, string, ...any) (database.Rows, error) {
+	return nil, sql.ErrConnDone
+}
+func (closedConnection) Exec(context.Context, string, ...any) error { return sql.ErrConnDone }
+func (closedConnection) Close() error                               { return nil }
+
 // Reconnect closes the current connection/proxy and opens a fresh one,
 // restoring the active database if one was selected.
 func (s *Session) Reconnect(ctx context.Context, p Profile) error {
 	prevDB := s.CurrentDatabase
 	s.Close()
-	s.Conn = nil
+	s.Conn = closedConnection{}
 	s.proxy = nil
 
 	fresh, err := openSession(ctx, p, s.Timeout)
@@ -185,7 +210,11 @@ func (s *Session) UseDatabase(ctx context.Context, name string) error {
 	}
 
 	if err != nil {
-		return fmt.Errorf("cannot switch database to %q: %s", name, redact(err.Error(), s.dsn, s.proxies))
+		redacted := redact(err.Error(), s.dsn, s.proxies)
+		if redacted == err.Error() {
+			return fmt.Errorf("cannot switch database to %q: %w", name, err)
+		}
+		return fmt.Errorf("cannot switch database to %q: %s", name, redacted)
 	}
 	s.CurrentDatabase = name
 	return nil
@@ -240,6 +269,7 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 		}
 		_, err = fmt.Fprintf(w, "Time: %s%s\n", elapsed, detail)
 	}()
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	if !s.AllowWrite && isWriteStatement(query, s.syntax()) {
@@ -256,6 +286,10 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 		if s.BeforeOutput != nil {
 			s.BeforeOutput()
 		}
+	}
+	if s.Conn == nil {
+		beforeOutput()
+		return sql.ErrConnDone
 	}
 	if (s.Stats || shouldAudit) && affectedStatement(query, s.backend.Syntax()) {
 		if executor, ok := s.Conn.(database.ResultExecutor); ok {
@@ -277,9 +311,17 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 		beforeOutput()
 		return err
 	}
+	rowsClosed := false
+	closeRows := func() error {
+		if rowsClosed {
+			return nil
+		}
+		rowsClosed = true
+		return rows.Close()
+	}
 	defer func() {
 		beforeOutput()
-		closeErr := rows.Close()
+		closeErr := closeRows()
 		if err == nil {
 			err = closeErr
 		}
@@ -409,20 +451,68 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		// Close rows before cancel() and before s.Pager blocks so driver query-timeout
+		// watchers detach cleanly and do not kill the connection while browsing the pager.
+		hasNext := false
+		if truncated {
+			if err := closeRows(); err != nil {
+				return err
+			}
+			cancel()
+		} else {
+			hasNext = rows.NextResultSet()
+			if !hasNext {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				if err := closeRows(); err != nil {
+					return err
+				}
+				cancel()
+			}
+		}
 		if format == "table" {
 			beforeOutput()
 			if len(cols) > 0 {
 				paged := false
 				if s.Pager != nil && !s.Expanded && !streamed {
+					var refreshed bool
+					var latestSnap pagerSnapshot
+					var refreshFn func() (pagerSnapshot, error)
+					if !hasNext && isRefreshableQuery(query, s.syntax()) {
+						refreshFn = func() (pagerSnapshot, error) {
+							snap, rErr := s.querySnapshot(parentCtx, query, args...)
+							if rErr == nil {
+								refreshed = true
+								latestSnap = snap
+							}
+							return snap, rErr
+						}
+					}
 					var pagerErr error
 					elapsed := time.Since(started).Round(time.Microsecond)
-					paged, pagerErr = s.Pager(cols, tableRows, elapsed, truncated)
+					paged, pagerErr = s.Pager(pagerRequest{
+						table:     queryTableName(query, s.syntax()),
+						columns:   cols,
+						rows:      tableRows,
+						elapsed:   elapsed,
+						truncated: truncated,
+						refresh:   refreshFn,
+					})
 					if pagerErr != nil {
 						return pagerErr
 					}
 					if paged {
-						queryElapsed = elapsed
-						elapsedCaptured = true
+						if refreshed {
+							count = len(latestSnap.rows)
+							total = count
+							queryElapsed = latestSnap.elapsed
+							elapsedCaptured = true
+							truncated = latestSnap.truncated
+						} else {
+							queryElapsed = elapsed
+							elapsedCaptured = true
+						}
 					}
 				}
 				if !paged && (len(tableRows) > 0 || count == 0) {
@@ -454,10 +544,96 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 			_, err := fmt.Fprintf(w, `Result truncated after %d rows (--max-rows / \limit).`+"\n", count)
 			return err
 		}
-		if !rows.NextResultSet() {
-			return rows.Err()
+		if !hasNext {
+			return nil
 		}
 	}
+}
+
+func isRefreshableQuery(query string, syntax database.Syntax) bool {
+	if isWriteStatement(query, syntax) {
+		return false
+	}
+	if !syntax.JSONCommands && !syntax.LineCommands && !syntax.HTTPCommands && !syntax.SlashComments {
+		switch leadingSQLKeyword(query, syntax) {
+		case "CALL", "EXEC", "EXECUTE", "DO", "BEGIN", "START", "COMMIT", "ROLLBACK", "END", "SET":
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Session) querySnapshot(ctx context.Context, query string, args ...any) (pagerSnapshot, error) {
+	started := time.Now()
+	qCtx, cancel := context.WithTimeout(ctx, s.Timeout)
+	defer cancel()
+	if s.Conn == nil {
+		return pagerSnapshot{}, sql.ErrConnDone
+	}
+	rows, err := s.Conn.Query(qCtx, query, args...)
+	if err != nil {
+		return pagerSnapshot{}, err
+	}
+	rowsClosed := false
+	closeRows := func() error {
+		if rowsClosed {
+			return nil
+		}
+		rowsClosed = true
+		return rows.Close()
+	}
+	defer func() {
+		_ = closeRows()
+	}()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return pagerSnapshot{}, err
+	}
+	maxPagerRows := s.MaxPagerRows
+	if maxPagerRows <= 0 {
+		maxPagerRows = 5000
+	}
+	rowCap := maxPagerRows
+	if s.MaxRows > 0 && s.MaxRows < rowCap {
+		rowCap = s.MaxRows
+	}
+	maxCell := s.effectiveMaxCellWidth("table")
+	var tableRows [][]string
+	truncated := false
+	for rows.Next() {
+		if err := qCtx.Err(); err != nil {
+			return pagerSnapshot{}, err
+		}
+		if len(tableRows) >= rowCap {
+			truncated = true
+			break
+		}
+		row, err := rows.Row()
+		if err != nil {
+			return pagerSnapshot{}, err
+		}
+		fields := make([]string, len(cols))
+		for i, v := range row.Values {
+			text, _ := formatCellValue(v, maxCell)
+			fields[i] = text
+		}
+		tableRows = append(tableRows, fields)
+	}
+	if err := rows.Err(); err != nil {
+		return pagerSnapshot{}, err
+	}
+	// Close rows before cancel() so driver timeout watchers detach cleanly.
+	if err := closeRows(); err != nil {
+		return pagerSnapshot{}, err
+	}
+	cancel()
+	return pagerSnapshot{
+		columns:   cols,
+		rows:      tableRows,
+		elapsed:   time.Since(started).Round(time.Microsecond),
+		truncated: truncated,
+	}, nil
 }
 
 func validFormat(format string) bool {

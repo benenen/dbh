@@ -52,6 +52,7 @@ func TestTerminalLargeResultSetPager(t *testing.T) {
 
 	// 40 rows exceeds 20-row terminal height: auto pager opens.
 	pagerView := term.exchange("SELECT * FROM nums ORDER BY id;\r", "dbh results (40 rows")
+	contains(t, pagerView, "• nums")
 	contains(t, pagerView, "row-01")
 	// Keep mouse selection native and let the terminal send arrow keys for wheel scrolling.
 	contains(t, pagerView, "\x1b[?1007s\x1b[?1007h")
@@ -104,6 +105,7 @@ func TestTerminalWideSmallResultOpensPager(t *testing.T) {
 
 	// Default \pager auto opens the horizontal pager even for 2 wide rows.
 	pagerView := term.exchange("SELECT * FROM wide_items LIMIT 2;\r", "dbh results (2 rows")
+	contains(t, pagerView, "• wide_items")
 	contains(t, pagerView, "Time:")
 	contains(t, pagerView, "2 rows returned")
 	contains(t, pagerView, "No")
@@ -148,9 +150,9 @@ func TestTerminalPagerAdvancedInteractions(t *testing.T) {
 	contains(t, pagerView, "alpha")
 
 	// Enter opens single-row detail view; l moves to row 2 (beta); Esc returns to table.
-	detail := term.exchange("\r", "Row 1 (1/3)")
+	detail := term.exchange("\r", "Row 1 (1/3) • items")
 	contains(t, detail, "alpha")
-	detail2 := term.exchange("l", "Row 2 (2/3)")
+	detail2 := term.exchange("l", "Row 2 (2/3) • items")
 	contains(t, detail2, "beta")
 	term.exchange("\x1b", "dbh results (3 rows")
 
@@ -223,6 +225,37 @@ func TestTerminalMetaCommandsAndHistoryDelete(t *testing.T) {
 	hist := term.exchange("\\history\r", "keep_me")
 	contains(t, hist, "keep_me")
 	excludes(t, hist, "delete_me")
+
+	term.exit("\\q\r")
+}
+
+func TestTerminalPagerF5Refresh(t *testing.T) {
+	f := newFixture(t)
+	f.sql(`CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);
+		INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');`, "--no-history")
+
+	term := f.terminal("--no-history")
+	if err := pty.Setsize(term.master, &pty.Winsize{Rows: 20, Cols: 100}); err != nil {
+		t.Fatal(err)
+	}
+	term.exchange("\\format table\r", "demo/main> ")
+	term.exchange("\\pager on\r", "demo/main> ")
+
+	pagerView := term.exchange("SELECT * FROM items ORDER BY id;\r", "dbh results (2 rows")
+	contains(t, pagerView, "• items")
+	contains(t, pagerView, "alpha")
+	contains(t, pagerView, "F5 refresh")
+
+	// Insert a new row from outside the interactive session while the pager is open.
+	f.sql("INSERT INTO items VALUES (3, 'gamma');", "--no-history")
+
+	refreshed := term.exchange("\x1b[15~", "gamma")
+	contains(t, refreshed, "dbh results (3 rows")
+	contains(t, refreshed, "• items")
+	contains(t, refreshed, "Refreshed (3 rows")
+
+	afterQuit := term.exchange("q", "demo/main> ")
+	contains(t, afterQuit, "(3 rows)")
 
 	term.exit("\\q\r")
 }

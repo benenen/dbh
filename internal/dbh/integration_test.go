@@ -140,3 +140,43 @@ func TestExternalMetadataNames(t *testing.T) {
 		})
 	}
 }
+
+func TestMySQLTruncatedPagerDoesNotKillConnection(t *testing.T) {
+	dsn := os.Getenv("DBH_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("set DBH_TEST_MYSQL_DSN to run")
+	}
+	ctx := context.Background()
+	s, err := openSession(ctx, Profile{Name: "mysql-pager", Driver: "mysql", DSN: dsn}, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.Timeout = 300 * time.Millisecond
+	s.MaxRows = 2
+	var out, notice bytes.Buffer
+	s.Notice = &notice
+	s.Pager = func(pagerRequest) (bool, error) {
+		time.Sleep(600 * time.Millisecond)
+		return true, nil
+	}
+
+	err = s.Execute(ctx, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5", "table", &out)
+	if err != nil {
+		t.Fatalf("first truncated query failed: %v", err)
+	}
+	if !strings.Contains(notice.String(), "Result truncated after 2 rows") {
+		t.Fatalf("expected truncation notice, got %q", notice.String())
+	}
+
+	out.Reset()
+	notice.Reset()
+	s.Pager = nil
+	if err := s.Execute(ctx, "SELECT 1", "table", &out); err != nil {
+		t.Fatalf("follow-up query after slow pager failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "(1 rows)") {
+		t.Fatalf("expected follow-up query output, got %q", out.String())
+	}
+}

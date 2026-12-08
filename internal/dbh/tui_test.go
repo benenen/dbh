@@ -3,11 +3,14 @@ package dbh
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/benenen/dbh/internal/database"
+	"github.com/benenen/dbh/internal/database/registry"
 	"github.com/rivo/uniseg"
 )
 
@@ -196,7 +199,7 @@ func TestSessionMaxPagerRowsAndCanceledContext(t *testing.T) {
 	pagerCalls := 0
 	s.MaxPagerRows = 3
 	s.BatchSize = 2
-	s.Pager = func(_ []string, _ [][]string, _ time.Duration, _ bool) (bool, error) {
+	s.Pager = func(pagerRequest) (bool, error) {
 		pagerCalls++
 		return true, nil
 	}
@@ -312,7 +315,7 @@ func TestTablePagerPinnedNoColumn(t *testing.T) {
 
 func TestParseTUIKeysAndWordDeletion(t *testing.T) {
 	// An unknown CSI is ignored between the modified arrow and Ctrl-W.
-	keys := parseTUIKeys([]byte("\x1b[1;5C\x1b[15~\x17"))
+	keys := parseTUIKeys([]byte("\x1b[1;5C\x1b[99~\x17"))
 	if len(keys) != 2 || keys[0].kind != keyRight || keys[1].kind != keyCtrlW {
 		t.Fatalf("unexpected keys: %+v", keys)
 	}
@@ -379,11 +382,13 @@ func TestTablePagerSearchEscClearAndNarrowClipping(t *testing.T) {
 }
 
 func TestParseTUIKeysTabAndHistoryDelete(t *testing.T) {
-	keys := parseTUIKeys([]byte("\t\x1b[Z\x04"))
-	if len(keys) != 3 ||
+	keys := parseTUIKeys([]byte("\t\x1b[Z\x04\x1b[15~\x1b[15;1~"))
+	if len(keys) != 5 ||
 		keys[0].kind != keyTab ||
 		keys[1].kind != keyShiftTab ||
-		keys[2].kind != keyCtrlD {
+		keys[2].kind != keyCtrlD ||
+		keys[3].kind != keyF5 ||
+		keys[4].kind != keyF5 {
 		t.Fatalf("unexpected keys: %+v", keys)
 	}
 
@@ -533,5 +538,252 @@ func TestTablePagerSearchAndHorizontalJump(t *testing.T) {
 	}
 	if m.searching || m.query != "" {
 		t.Fatalf("expected cleared search state, got searching=%v query=%q", m.searching, m.query)
+	}
+}
+
+func TestQueryTableName(t *testing.T) {
+	mysqlBackend, err := registry.Lookup("mysql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgBackend, err := registry.Lookup("postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mongoBackend, err := registry.Lookup("mongo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		query  string
+		driver string
+		want   string
+	}{
+		{name: "single table", query: "SELECT * FROM lm_experiment_resolve;", driver: "mysql", want: "lm_experiment_resolve"},
+		{name: "schema qualified", query: "SELECT * FROM resource.lm_experiment_resolve;", driver: "mysql", want: "resource.lm_experiment_resolve"},
+		{name: "backtick quoted", query: "SELECT * FROM `resource`.`lm_experiment_resolve`;", driver: "mysql", want: "resource.lm_experiment_resolve"},
+		{name: "double quoted", query: `SELECT * FROM "public"."users";`, driver: "postgres", want: "public.users"},
+		{name: "join", query: "SELECT * FROM users u JOIN orders o ON u.id = o.user_id;", driver: "mysql", want: "users, orders"},
+		{name: "self join dedup", query: "SELECT * FROM users a JOIN users b ON a.id = b.manager_id;", driver: "mysql", want: "users"},
+		{name: "comma join", query: "SELECT * FROM users u, orders o WHERE u.id = o.user_id;", driver: "mysql", want: "users, orders"},
+		{name: "subquery from", query: "SELECT * FROM (SELECT id FROM inner_t) sub;", driver: "mysql", want: ""},
+		{name: "many tables capped", query: "SELECT * FROM t1 JOIN t2 ON 1=1 JOIN t3 ON 1=1 JOIN t4 ON 1=1 JOIN t5 ON 1=1;", driver: "mysql", want: "t1, t2, t3, +2"},
+		{name: "table stmt", query: "TABLE users;", driver: "postgres", want: "users"},
+		{name: "insert returning", query: "INSERT INTO items VALUES (1) RETURNING *;", driver: "postgres", want: "items"},
+		{name: "scalar select", query: "SELECT 1;", driver: "mysql", want: ""},
+		{name: "mongo find", query: `{"find":"users","filter":{"active":true}}`, driver: "mongo", want: "users"},
+	}
+
+	syntaxes := map[string]database.Syntax{
+		"mysql":    mysqlBackend.Syntax(),
+		"postgres": pgBackend.Syntax(),
+		"mongo":    mongoBackend.Syntax(),
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := queryTableName(tc.query, syntaxes[tc.driver]); got != tc.want {
+				t.Fatalf("queryTableName(%q) = %q, want %q", tc.query, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTablePagerHeaderShowsTableName(t *testing.T) {
+	cols := []string{"id", "name", "role"}
+	rows := [][]string{
+		{"1", "alice", "admin"},
+		{"2", "bob", "viewer"},
+	}
+	numberedCols, numberedRows := prependRowNumbers(cols, rows)
+	var buf bytes.Buffer
+	if err := renderTable(&buf, numberedCols, numberedRows, tableNaturalWidth(numberedCols, numberedRows)); err != nil {
+		t.Fatal(err)
+	}
+	m := newTablePagerModel(buf.String(), len(rows), len(cols))
+	m.pinFirstColumn()
+	m.setSourceData(cols, rows)
+	m.table = "lm_experiment_resolve"
+	m.elapsed = 12 * time.Millisecond
+	m.hasElapsed = true
+	m.Resize(120, 12)
+
+	view := m.Render()
+	if !strings.Contains(view, "dbh results (2 rows × 3 cols) • lm_experiment_resolve • Time:") {
+		t.Fatalf("expected table name in pager header:\n%s", view)
+	}
+
+	m.HandleKey(tuiKey{kind: keyEnter})
+	detail := m.Render()
+	if !strings.Contains(detail, "Row 1 (1/2) • lm_experiment_resolve • 3 cols") {
+		t.Fatalf("expected table name in row detail header:\n%s", detail)
+	}
+
+	ctx := context.Background()
+	s, err := openSession(ctx, Profile{Name: "mem", Driver: "sqlite", DSN: ":memory:"}, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Execute(ctx, "CREATE TABLE nums (n INT); INSERT INTO nums VALUES (1),(2);", "table", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	gotTable := ""
+	s.Pager = func(req pagerRequest) (bool, error) {
+		gotTable = req.table
+		return true, nil
+	}
+	if err := s.Execute(ctx, "SELECT n FROM nums;", "table", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if gotTable != "nums" {
+		t.Fatalf("Session.Pager received table=%q, want %q", gotTable, "nums")
+	}
+}
+
+func TestTablePagerRefreshF5(t *testing.T) {
+	cols := []string{"id", "name"}
+	initialRows := [][]string{{"1", "alpha"}, {"2", "beta"}}
+	numberedCols, numberedRows := prependRowNumbers(cols, initialRows)
+	var buf bytes.Buffer
+	if err := renderTable(&buf, numberedCols, numberedRows, tableNaturalWidth(numberedCols, numberedRows)); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newTablePagerModel(buf.String(), len(initialRows), len(cols))
+	m.pinFirstColumn()
+	m.setSourceData(cols, initialRows)
+	m.table = "items"
+	m.Resize(100, 12)
+
+	// No refreshFn reports unavailable cleanly.
+	m.HandleKey(tuiKey{kind: keyF5})
+	if !strings.Contains(m.statusMsg, "Refresh unavailable") {
+		t.Fatalf("expected Refresh unavailable, got %q", m.statusMsg)
+	}
+
+	// Wire refreshFn returning updated rows.
+	snap := pagerSnapshot{
+		columns:   cols,
+		rows:      [][]string{{"1", "alpha-v2"}, {"2", "beta"}, {"3", "gamma"}},
+		elapsed:   5 * time.Millisecond,
+		truncated: true,
+	}
+	var failErr error
+	m.refreshFn = func() (pagerSnapshot, error) {
+		if failErr != nil {
+			return pagerSnapshot{}, failErr
+		}
+		return snap, nil
+	}
+
+	// Failure keeps existing rows and reports Refresh failed.
+	failErr = errors.New("connection lost")
+	m.HandleKey(tuiKey{kind: keyF5})
+	if !strings.Contains(m.statusMsg, "Refresh failed: connection lost") || m.rows != 2 {
+		t.Fatalf("expected failed refresh to keep 2 rows, got rows=%d status=%q", m.rows, m.statusMsg)
+	}
+
+	// Activate filter & search before F5; both must survive refresh.
+	failErr = nil
+	m.HandleKey(tuiKey{kind: keyRune, r: '&'})
+	for _, r := range "alpha" {
+		m.HandleKey(tuiKey{kind: keyRune, r: r})
+	}
+	m.HandleKey(tuiKey{kind: keyEnter})
+	m.HandleKey(tuiKey{kind: keyRune, r: '/'})
+	for _, r := range "v2" {
+		m.HandleKey(tuiKey{kind: keyRune, r: r})
+	}
+	m.HandleKey(tuiKey{kind: keyEnter})
+	if len(m.matches) != 0 {
+		t.Fatalf("expected 0 matches before refresh, got %d", len(m.matches))
+	}
+
+	m.HandleKey(tuiKey{kind: keyF5})
+	if m.rows != 1 || len(m.rawRows) != 3 || !m.truncated {
+		t.Fatalf("unexpected refreshed filtered state: rows=%d raw=%d truncated=%v", m.rows, len(m.rawRows), m.truncated)
+	}
+	if len(m.matches) != 1 || !strings.Contains(m.statusMsg, "Refreshed (3 rows") {
+		t.Fatalf("expected 1 search match and Refreshed status, got matches=%d status=%q", len(m.matches), m.statusMsg)
+	}
+	view := m.Render()
+	if !strings.Contains(view, "dbh results (1 rows × 2 cols) • items") || !strings.Contains(view, "truncated") {
+		t.Fatalf("unexpected refreshed view:\n%s", view)
+	}
+
+	// Clear filter, open detail view, refresh in detail view.
+	m.HandleKey(tuiKey{kind: keyEsc}) // clears search
+	m.HandleKey(tuiKey{kind: keyEsc}) // clears filter
+	m.HandleKey(tuiKey{kind: keyEnter})
+	if !m.detailOpen {
+		t.Fatal("expected detail view open")
+	}
+	snap.rows = [][]string{{"1", "alpha-v3"}, {"2", "beta"}}
+	snap.truncated = false
+	m.HandleKey(tuiKey{kind: keyF5})
+	detail := m.Render()
+	if !strings.Contains(detail, "alpha-v3") || !strings.Contains(detail, "F5 refresh") {
+		t.Fatalf("expected updated detail view with F5 hint:\n%s", detail)
+	}
+
+	// Refresh to empty rows closes detail view cleanly.
+	snap.rows = nil
+	m.HandleKey(tuiKey{kind: keyF5})
+	if m.detailOpen || m.rows != 0 {
+		t.Fatalf("expected detail view to close on empty refresh, detailOpen=%v rows=%d", m.detailOpen, m.rows)
+	}
+}
+
+func TestSessionPagerRefreshAndWriteSafety(t *testing.T) {
+	ctx := context.Background()
+	s, err := openSession(ctx, Profile{Name: "mem", Driver: "sqlite", DSN: ":memory:"}, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Execute(ctx, "CREATE TABLE items (id INT, name TEXT); INSERT INTO items VALUES (1, 'a'), (2, 'b');", "table", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	s.Stats = true
+	s.Pager = func(req pagerRequest) (bool, error) {
+		if req.refresh == nil {
+			t.Fatal("expected non-nil refresh callback for SELECT")
+		}
+		if len(req.rows) != 2 {
+			t.Fatalf("expected 2 initial rows, got %d", len(req.rows))
+		}
+		if err := s.Execute(ctx, "INSERT INTO items VALUES (3, 'c');", "table", &bytes.Buffer{}); err != nil {
+			return false, err
+		}
+		snap, err := req.refresh()
+		if err != nil {
+			return false, err
+		}
+		if len(snap.rows) != 3 || snap.rows[2][1] != "c" {
+			t.Fatalf("unexpected refreshed snapshot: %+v", snap)
+		}
+		return true, nil
+	}
+	if err := s.Execute(ctx, "SELECT id, name FROM items ORDER BY id;", "table", &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "(3 rows)") {
+		t.Fatalf("expected post-pager output to reflect refreshed count (3 rows), got %q", out.String())
+	}
+
+	var writeRefreshNil bool
+	s.Pager = func(req pagerRequest) (bool, error) {
+		writeRefreshNil = req.refresh == nil
+		return true, nil
+	}
+	if err := s.Execute(ctx, "INSERT INTO items VALUES (99, 'x') RETURNING id;", "table", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if !writeRefreshNil {
+		t.Fatal("expected nil refresh callback for write statement with RETURNING")
 	}
 }

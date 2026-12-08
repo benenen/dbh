@@ -440,6 +440,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 	s.Stats = true
 	s.Notice = errOut
 	sessionDelimiter := ";"
+	tx := &txTracker{}
 	c := &completer{}
 	if err := c.refresh(ctx, s); err != nil {
 		_, _ = fmt.Fprintln(errOut, "Schema completion unavailable:", err)
@@ -484,11 +485,24 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 			s.Pager = nil
 			return
 		}
-		s.Pager = func(columns []string, rows [][]string, elapsed time.Duration, truncated bool) (bool, error) {
-			if !shouldUsePager(pagerMode, out, columns, rows) {
+		s.Pager = func(req pagerRequest) (bool, error) {
+			if !shouldUsePager(pagerMode, out, req.columns, req.rows) {
 				return false, nil
 			}
-			if err := runTablePager(columns, rows, elapsed, truncated); err != nil {
+			if req.refresh != nil {
+				baseRefresh := req.refresh
+				req.refresh = func() (pagerSnapshot, error) {
+					snap, err := baseRefresh()
+					if err != nil && isBrokenConnectionError(err) && !tx.active() {
+						if recErr := s.Reconnect(ctx, p); recErr == nil {
+							tx.reset()
+							return baseRefresh()
+						}
+					}
+					return snap, err
+				}
+			}
+			if err := runTablePager(req); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -696,45 +710,39 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					_, _ = fmt.Fprintln(errOut, `Usage: \use DATABASE`)
 					break
 				}
-				stopSpinner := startSpinner(errOut, "Switching database")
-				useErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
-					if err := s.UseDatabase(qCtx, name); err != nil {
-						return err
-					}
-					return nil
+				useErr, interrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Switching database", true, func(qCtx context.Context) error {
+					return s.UseDatabase(qCtx, name)
 				})
-				stopSpinner()
 				if interrupted {
 					_, _ = fmt.Fprintln(errOut, "Canceled.")
 					break
 				}
 				if useErr != nil {
 					_, _ = fmt.Fprintln(errOut, useErr)
+					printBrokenConnectionHint(errOut, useErr, tx.active())
 					break
 				}
 				_, _ = fmt.Fprintln(out, "Database changed to", name)
-				stopRefresh := startSpinner(errOut, "Refreshing schema")
-				refErr, refInterrupted := runInterruptible(ctx, func(qCtx context.Context) error {
+				refErr, refInterrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Refreshing schema", true, func(qCtx context.Context) error {
 					return c.refresh(qCtx, s)
 				})
-				stopRefresh()
 				if refInterrupted {
 					_, _ = fmt.Fprintln(errOut, "Schema refresh canceled.")
 				} else if refErr != nil {
 					_, _ = fmt.Fprintln(errOut, "Schema completion unavailable:", refErr)
+					printBrokenConnectionHint(errOut, refErr, tx.active())
 				}
 			case `\refresh`:
-				stopSpinner := startSpinner(errOut, "Refreshing schema")
-				refErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
+				refErr, interrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Refreshing schema", true, func(qCtx context.Context) error {
 					return c.refresh(qCtx, s)
 				})
-				stopSpinner()
 				if interrupted {
 					_, _ = fmt.Fprintln(errOut, "Canceled.")
 					break
 				}
 				if refErr != nil {
 					_, _ = fmt.Fprintln(errOut, refErr)
+					printBrokenConnectionHint(errOut, refErr, tx.active())
 				}
 				c.refreshSnippets(store)
 			case `\database`, `\tables`:
@@ -747,8 +755,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					pattern = fields[1]
 				}
 				var names []string
-				stopSpinner := startSpinner(errOut, "Loading metadata")
-				metaErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
+				metaErr, interrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Loading metadata", true, func(qCtx context.Context) error {
 					var err error
 					if fields[0] == `\database` {
 						names, err = s.Databases(qCtx)
@@ -757,13 +764,13 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					}
 					return err
 				})
-				stopSpinner()
 				if interrupted {
 					_, _ = fmt.Fprintln(errOut, "Canceled.")
 					break
 				}
 				if metaErr != nil {
 					_, _ = fmt.Fprintln(errOut, metaErr)
+					printBrokenConnectionHint(errOut, metaErr, tx.active())
 				} else {
 					for _, n := range filterList(names, pattern) {
 						_, _ = fmt.Fprintln(out, n)
@@ -775,9 +782,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					_, _ = fmt.Fprintf(errOut, "Usage: %s TABLE\n", fields[0])
 					break
 				}
-				stopSpinner := startSpinner(errOut, "Loading metadata")
-				s.BeforeOutput = stopSpinner
-				metaErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
+				metaErr, interrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Loading metadata", true, func(qCtx context.Context) error {
 					switch fields[0] {
 					case `\describe`:
 						return s.Describe(qCtx, table, format, out)
@@ -787,12 +792,11 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 						return s.Indexes(qCtx, table, format, out)
 					}
 				})
-				stopSpinner()
-				s.BeforeOutput = nil
 				if interrupted {
 					_, _ = fmt.Fprintln(errOut, "Canceled.")
 				} else if metaErr != nil {
 					_, _ = fmt.Fprintln(errOut, metaErr)
+					printBrokenConnectionHint(errOut, metaErr, tx.active())
 				}
 			case `\history`:
 				pattern := strings.TrimSpace(line[len(fields[0]):])
@@ -900,6 +904,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 						label = "Command error:"
 					}
 					_, _ = fmt.Fprintln(errOut, label, execErr)
+					printBrokenConnectionHint(errOut, execErr, tx.active())
 				}
 			case `\snippet`:
 				sub := "list"
@@ -1036,6 +1041,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 							label = "Command error:"
 						}
 						_, _ = fmt.Fprintln(errOut, label, execErr)
+						printBrokenConnectionHint(errOut, execErr, tx.active())
 					}
 				default:
 					_, _ = fmt.Fprintln(errOut, `Usage: \snippet [list|show|save|run|rm] ...`)
@@ -1054,6 +1060,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					_, _ = fmt.Fprintln(errOut, recErr)
 					break
 				}
+				tx.reset()
 				_, _ = fmt.Fprintln(out, "Reconnected to", p.Name)
 				if err := c.refresh(ctx, s); err != nil {
 					_, _ = fmt.Fprintln(errOut, "Schema completion unavailable:", err)
@@ -1126,8 +1133,10 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					}
 					if execErr != nil {
 						_, _ = fmt.Fprintln(errOut, "SQL error:", execErr)
+						printBrokenConnectionHint(errOut, execErr, tx.active())
 						break
 					}
+					tx.observe(stmt, s.syntax())
 				}
 			case `\e`, `\edit`:
 				seed := strings.TrimSpace(resume)
@@ -1182,19 +1191,16 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					break
 				}
 				for _, eq := range explainQueries {
-					stopSpinner := startSpinner(errOut, "Running explain")
-					s.BeforeOutput = stopSpinner
-					execErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
+					execErr, interrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Running explain", !analyze, func(qCtx context.Context) error {
 						return s.Execute(qCtx, eq, format, activeOut())
 					})
-					stopSpinner()
-					s.BeforeOutput = nil
 					if interrupted {
 						_, _ = fmt.Fprintln(errOut, "Query canceled.")
 						break
 					}
 					if execErr != nil {
 						_, _ = fmt.Fprintln(errOut, "SQL error:", execErr)
+						printBrokenConnectionHint(errOut, execErr, tx.active())
 						break
 					}
 				}
@@ -1224,15 +1230,11 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 				}
 				history.entries = retainHistory(append(history.entries, entry), store.HistoryLimit)
 			}
-			stopSpinner := startSpinner(errOut, "Running query")
-			s.BeforeOutput = stopSpinner
 			prevDB := s.CurrentDatabase
 			lastQuery = q
-			execErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
+			execErr, interrupted := executeWithAutoReconnect(ctx, s, p, tx, errOut, "Running query", isSafeAutoRetryQuery(q, s.syntax()), func(qCtx context.Context) error {
 				return s.Execute(qCtx, q, format, activeOut())
 			})
-			stopSpinner()
-			s.BeforeOutput = nil
 			if interrupted {
 				_, _ = fmt.Fprintln(errOut, "Query canceled.")
 				break
@@ -1243,8 +1245,10 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					label = "Command error:"
 				}
 				_, _ = fmt.Fprintln(errOut, label, execErr)
+				printBrokenConnectionHint(errOut, execErr, tx.active())
 				break
 			}
+			tx.observe(q, s.syntax())
 			if _, use, _ := parseUseDatabase(q, s.backend.Syntax()); use || s.CurrentDatabase != prevDB {
 				if err := c.refresh(ctx, s); err != nil {
 					_, _ = fmt.Fprintln(errOut, "Schema completion unavailable:", err)
@@ -1331,6 +1335,7 @@ func runWatch(ctx context.Context, s *Session, query, format string, interval ti
 				return
 			}
 			_, _ = fmt.Fprintln(errOut, "Error:", err)
+			printBrokenConnectionHint(errOut, err, false)
 		}
 		select {
 		case <-watchCtx.Done():

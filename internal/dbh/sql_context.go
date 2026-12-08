@@ -1,6 +1,8 @@
 package dbh
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode"
 
@@ -263,4 +265,102 @@ func completionIdentifier(name string, syntax database.Syntax) string {
 		}
 	}
 	return strings.Join(parts, ".")
+}
+
+// queryTableName extracts a concise table or collection name summary from a
+// query for interactive pager and row-detail headers.
+func queryTableName(query string, syntax database.Syntax) string {
+	if syntax.JSONCommands {
+		var doc map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(query)), &doc) == nil {
+			for _, key := range []string{"find", "aggregate", "distinct", "count", "listIndexes"} {
+				if name, ok := doc[key].(string); ok && name != "" {
+					return name
+				}
+			}
+		}
+		return ""
+	}
+	if syntax.LineCommands || syntax.HTTPCommands || syntax.SlashComments {
+		return ""
+	}
+
+	tokens := contextTokens(query, syntax)
+	if len(tokens) == 0 {
+		return ""
+	}
+
+	readIdent := func(j int) (string, int) {
+		for j < len(tokens) && (tokenIs(tokens[j], "ONLY") || tokenIs(tokens[j], "LATERAL")) {
+			j++
+		}
+		if j >= len(tokens) || tokens[j].text == "" || tokens[j].text == "(" || tokens[j].text == ";" || (!tokens[j].quoted && reservedAlias(tokens[j])) {
+			return "", j
+		}
+		name := tokens[j].text
+		j++
+		for j+1 < len(tokens) && !tokens[j].quoted && tokens[j].text == "." && tokens[j+1].text != "" {
+			name += "." + tokens[j+1].text
+			j += 2
+		}
+		return name, j
+	}
+
+	var tables []string
+	seen := make(map[string]bool)
+	addTable := func(name string) {
+		if name == "" {
+			return
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		tables = append(tables, name)
+	}
+
+	firstIdx := -1
+	for i, t := range tokens {
+		if t.depth == 0 {
+			firstIdx = i
+			break
+		}
+	}
+	if firstIdx >= 0 && (tokenIs(tokens[firstIdx], "TABLE") || tokenIs(tokens[firstIdx], "DESCRIBE") || tokenIs(tokens[firstIdx], "DESC")) {
+		if name, _ := readIdent(firstIdx + 1); name != "" {
+			addTable(name)
+		}
+	} else {
+		for i, t := range tokens {
+			if t.depth != 0 {
+				continue
+			}
+			if tokenIs(t, "FROM") || tokenIs(t, "JOIN") || (t.text == "," && !t.quoted && tableContext(tokens[:i+1])) {
+				if name, _ := readIdent(i + 1); name != "" {
+					addTable(name)
+				}
+			}
+		}
+		if len(tables) == 0 {
+			for i, t := range tokens {
+				if t.depth != 0 {
+					continue
+				}
+				if tokenIs(t, "INTO") || tokenIs(t, "UPDATE") {
+					if name, _ := readIdent(i + 1); name != "" {
+						addTable(name)
+					}
+				}
+			}
+		}
+	}
+
+	if len(tables) == 0 {
+		return ""
+	}
+	if len(tables) <= 3 {
+		return strings.Join(tables, ", ")
+	}
+	return fmt.Sprintf("%s, +%d", strings.Join(tables[:3], ", "), len(tables)-3)
 }
