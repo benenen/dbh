@@ -241,3 +241,116 @@ func TestMatchFilterAndListFiltering(t *testing.T) {
 		t.Fatalf("\\database candidates = (%v, %q)", got, prefix)
 	}
 }
+
+func TestOrderByCompletionContext(t *testing.T) {
+	c := &completer{
+		words:   []string{"SELECT", "FROM", "WHERE", "ORDER", "BY", "ASC", "DESC", "NULLS", "LIMIT", "OFFSET", "users", "id", "name", "created_at"},
+		tables:  []string{"users", "orders"},
+		columns: map[string][]string{"users": {"id", "name", "created_at"}, "orders": {"order_id", "user_id"}},
+	}
+
+	for _, tt := range []struct {
+		sql    string
+		pos    int
+		want   []string
+		prefix string
+	}{
+		// Single ORDER BY
+		{"SELECT * FROM users ORDER BY id ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users order by id a", -1, []string{"ASC"}, "a"},
+		{"SELECT * FROM users ORDER BY id d", -1, []string{"DESC"}, "d"},
+		{"SELECT * FROM users ORDER BY id de", -1, []string{"DESC"}, "de"},
+		{"SELECT * FROM users u ORDER BY u.id ", -1, []string{"ASC", "DESC"}, ""},
+		{`SELECT * FROM users ORDER BY "order items" `, -1, []string{"ASC", "DESC"}, ""},
+		{`SELECT * FROM users ORDER BY "desc" `, -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY 1 ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY LOWER(name) ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY CASE WHEN a THEN 1 ELSE 2 END ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY a IS NOT NULL ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY a COLLATE NOCASE ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY first ", -1, []string{"ASC", "DESC"}, ""},
+
+		// Composite ORDER BY
+		{"SELECT * FROM users ORDER BY id, name ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY id ASC, name ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY id DESC, name ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY id ASC, name d", -1, []string{"DESC"}, "d"},
+		{"SELECT * FROM users ORDER BY id DESC, name a", -1, []string{"ASC"}, "a"},
+		{"SELECT * FROM users ORDER BY id, name DESC, created_at ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY id,name ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY COALESCE(a, b), c ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users u ORDER BY u.id DESC, u.name ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users u ORDER BY u.id DESC, u.", -1, []string{"u.id", "u.name", "u.created_at"}, "u."},
+		{"SELECT * FROM users ORDER BY a DESC NULLS LAST, b ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users ORDER BY id , name DESC", len("SELECT * FROM users ORDER BY id "), []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users u\nORDER BY u.id DESC,\n  u.name ", -1, []string{"ASC", "DESC"}, ""},
+
+		// NULLS FIRST / LAST
+		{"SELECT * FROM users ORDER BY id NULLS ", -1, []string{"FIRST", "LAST"}, ""},
+		{"SELECT * FROM users ORDER BY id DESC NULLS ", -1, []string{"FIRST", "LAST"}, ""},
+		{"SELECT * FROM users ORDER BY id DESC NULLS l", -1, []string{"LAST"}, "l"},
+		{"SELECT * FROM users ORDER BY id DESC NULLS LAST ", -1, nil, ""},
+
+		// Window functions and subqueries
+		{"SELECT ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT ROW_NUMBER() OVER (ORDER BY dept ASC, salary ", -1, []string{"ASC", "DESC"}, ""},
+		{"SELECT * FROM users WHERE id IN (SELECT user_id FROM orders ORDER BY created_at ", -1, []string{"ASC", "DESC"}, ""},
+
+		// Negative / boundary cases
+		{"SELECT * FROM users ORDER BY ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id, ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id DESC, ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id ASC ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id DESC ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id, name DESC ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY LOWER(name)", -1, nil, ""},
+		{`SELECT * FROM users ORDER BY "name"`, -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id + ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id IS ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id IS NOT ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id COLLATE ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY CASE WHEN id ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY COALESCE(a, b ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY (id ", -1, nil, ""},
+		{"SELECT * FROM users GROUP BY id ", -1, nil, ""},
+		{"SELECT * FROM users GROUP BY a, b ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id LIMIT 10 ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id OFFSET 5 ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id; SELECT name ", -1, nil, ""},
+		{"SELECT * FROM (SELECT * FROM users ORDER BY id) t ", -1, nil, ""},
+		{"SELECT (SELECT * FROM a ORDER BY x), (SELECT y ", -1, nil, ""},
+		{"SELECT 'ORDER BY id' AS x ", -1, nil, ""},
+		{"SELECT * FROM users /* ORDER BY id */ WHERE a ", -1, nil, ""},
+	} {
+		pos := tt.pos
+		if pos < 0 {
+			pos = len([]rune(tt.sql))
+		}
+		got, prefix := c.candidates([]rune(tt.sql), pos)
+		if !reflect.DeepEqual(got, tt.want) || prefix != tt.prefix {
+			t.Errorf("%q at %d: got (%q, %q), want (%q, %q)", tt.sql, pos, got, prefix, tt.want, tt.prefix)
+		}
+	}
+
+	// Fallthrough to following SQL clauses when prefix doesn't match ASC/DESC.
+	for _, tt := range []struct {
+		sql  string
+		want string
+	}{
+		{"SELECT * FROM users ORDER BY id l", "LIMIT"},
+		{"SELECT * FROM users ORDER BY id ASC, name off", "OFFSET"},
+		{"SELECT * FROM users ORDER BY id DESC nu", "NULLS"},
+	} {
+		got, _ := c.candidates([]rune(tt.sql), len([]rune(tt.sql)))
+		found := false
+		for _, w := range got {
+			if w == tt.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%q: expected %q in fallthrough candidates %q", tt.sql, tt.want, got)
+		}
+	}
+}

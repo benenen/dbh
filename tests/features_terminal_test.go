@@ -70,3 +70,45 @@ func TestTerminalListCommandSearch(t *testing.T) {
 
 	term.exit("\\q\r")
 }
+
+func TestTerminalOrderByCompletion(t *testing.T) {
+	f := newFixture(t)
+	f.sql(`CREATE TABLE users(id INTEGER, name TEXT); INSERT INTO users VALUES (1, 'B'), (1, 'A'), (2, 'C');`, "--no-history")
+
+	term := f.terminal("--no-history")
+	// Single ORDER BY column followed by a space offers ASC and DESC before Tab.
+	term.exchange("SELECT name FROM users ORDER BY id")
+	out := term.exchange(" ", "DESC")
+	contains(t, out, "ASC")
+	out = term.exchange("d", "DESC")
+	contains(t, out, "DESC")
+	term.exchange("\t")
+
+	// Composite ORDER BY: after ", name ", ASC and DESC appear again before Tab.
+	term.exchange(", name")
+	out = term.exchange(" ", "DESC")
+	contains(t, out, "ASC")
+	term.exchange("a", "ASC")
+	term.exchange("\t")
+	out = term.exchange(";\r", `{"name":"C"}`)
+	cIdx := strings.Index(out, `{"name":"C"}`)
+	aIdx := strings.Index(out, `{"name":"A"}`)
+	bIdx := strings.Index(out, `{"name":"B"}`)
+	if cIdx < 0 || aIdx < 0 || bIdx < 0 || !(cIdx < aIdx && aIdx < bIdx) {
+		t.Fatalf("expected id DESC, name ASC order (C, A, B), got %q", out)
+	}
+
+	// Trailing space right after a comma must not suggest ASC/DESC prematurely.
+	term.exchange("SELECT name FROM users ORDER BY id DESC,")
+	out = term.exchange(" ")
+	excludes(t, out, "ASC")
+	excludes(t, out, "DESC\r\n")
+	term.exchange("\x03", "demo/main> ")
+
+	// Non-direction prefix still falls through to following clauses like LIMIT.
+	term.exchange("SELECT name FROM users ORDER BY id ")
+	term.exchange("l", "LIMIT")
+	term.exchange("\x03", "demo/main> ")
+
+	term.exit("\\q\r")
+}

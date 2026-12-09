@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/benenen/dbh/internal/database"
 	"github.com/benenen/dbh/internal/database/registry"
@@ -135,6 +136,14 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 				matches[i] = qualifier + "." + completionIdentifier(matches[i], c.syntax)
 			}
 			return matches, prefix
+		}
+		if start > 0 && unicode.IsSpace(line[start-1]) {
+			if dirWords := orderByContextWords(before); len(dirWords) > 0 {
+				matches := matching(dirWords, prefix)
+				if prefix == "" || len(matches) > 0 {
+					return matches, prefix
+				}
+			}
 		}
 	}
 	if prefix == "" {
@@ -291,7 +300,7 @@ func (h *sqlHistory) GetLine(pos int) (string, error) {
 func (h *sqlHistory) Len() int  { return len(h.entries) }
 func (h *sqlHistory) Dump() any { return h.entries }
 
-var keywords = strings.Fields(`SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE ALTER DROP JOIN LEFT RIGHT INNER OUTER ON AS AND OR NOT NULL IS IN EXISTS LIKE ILIKE BETWEEN GROUP BY ORDER HAVING LIMIT OFFSET DISTINCT UNION ALL WITH RETURNING EXPLAIN BEGIN COMMIT ROLLBACK CASE WHEN THEN ELSE END COUNT SUM AVG MIN MAX TRUE FALSE PRIMARY KEY REFERENCES INDEX SHOW DESCRIBE PRAGMA`)
+var keywords = strings.Fields(`SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE ALTER DROP JOIN LEFT RIGHT INNER OUTER ON AS AND OR NOT NULL IS IN EXISTS LIKE ILIKE BETWEEN GROUP BY ORDER ASC DESC NULLS HAVING LIMIT OFFSET DISTINCT UNION ALL WITH RETURNING EXPLAIN BEGIN COMMIT ROLLBACK CASE WHEN THEN ELSE END COUNT SUM AVG MIN MAX TRUE FALSE PRIMARY KEY REFERENCES INDEX SHOW DESCRIBE PRAGMA`)
 
 func (c *completer) refresh(ctx context.Context, s *Session) error {
 	c.syntax = s.backend.Syntax()

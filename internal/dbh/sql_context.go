@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/benenen/dbh/internal/database"
 )
@@ -151,6 +152,133 @@ func tableContext(tokens []sqlToken) bool {
 		}
 	}
 	return false
+}
+
+// orderByContextWords returns sort-direction keywords when the tokens immediately
+// preceding the cursor end an ORDER BY sort item.
+func orderByContextWords(tokens []sqlToken) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	targetDepth := tokens[len(tokens)-1].depth
+	caseDepth := 0
+	inCurrentItem := true
+	foundOrderBy := false
+	var item []sqlToken
+
+	for i := len(tokens) - 1; i >= 0; i-- {
+		t := tokens[i]
+		if t.depth < targetDepth {
+			break
+		}
+		if t.depth > targetDepth {
+			continue
+		}
+		if tokenIs(t, "END") {
+			if inCurrentItem && caseDepth == 0 {
+				item = append(item, t)
+			}
+			caseDepth++
+			continue
+		}
+		if tokenIs(t, "CASE") {
+			if caseDepth == 0 {
+				return nil
+			}
+			caseDepth--
+			continue
+		}
+		if caseDepth > 0 {
+			continue
+		}
+		if !t.quoted && t.text == "," {
+			inCurrentItem = false
+			continue
+		}
+		if tokenIs(t, "BY") {
+			prevIdx := -1
+			for j := i - 1; j >= 0; j-- {
+				if tokens[j].depth < targetDepth {
+					break
+				}
+				if tokens[j].depth == targetDepth {
+					prevIdx = j
+					break
+				}
+			}
+			if prevIdx >= 0 && tokenIs(tokens[prevIdx], "ORDER") {
+				foundOrderBy = true
+				break
+			}
+			return nil
+		}
+		if !t.quoted && isOrderByTerminator(t.text) {
+			return nil
+		}
+		if inCurrentItem {
+			item = append(item, t)
+		}
+	}
+
+	if !foundOrderBy || len(item) == 0 {
+		return nil
+	}
+	if tokenIs(item[0], "NULLS") {
+		if len(item) >= 2 && (tokenIs(item[1], "ASC") || tokenIs(item[1], "DESC") || canFollowWithOrderDirection(item[1])) {
+			return []string{"FIRST", "LAST"}
+		}
+		return nil
+	}
+	if (tokenIs(item[0], "FIRST") || tokenIs(item[0], "LAST")) && len(item) >= 2 && tokenIs(item[1], "NULLS") {
+		return nil
+	}
+	for _, t := range item {
+		if tokenIs(t, "ASC") || tokenIs(t, "DESC") || tokenIs(t, "NULLS") {
+			return nil
+		}
+	}
+	if !canFollowWithOrderDirection(item[0]) {
+		return nil
+	}
+	return []string{"ASC", "DESC"}
+}
+
+func isOrderByTerminator(word string) bool {
+	switch strings.ToUpper(word) {
+	case ";", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
+		"INTO", "RETURNING", "WINDOW", "SETTINGS", "FORMAT", "QUALIFY",
+		"SELECT", "FROM", "WHERE", "GROUP", "HAVING", "JOIN", "ON",
+		"SET", "VALUES", "INSERT", "UPDATE", "DELETE", "WITH",
+		"CREATE", "ALTER", "DROP", "PARTITION":
+		return true
+	default:
+		return false
+	}
+}
+
+func canFollowWithOrderDirection(t sqlToken) bool {
+	if t.quoted {
+		return true
+	}
+	if t.text == "" {
+		return false
+	}
+	if t.text == ")" || t.text == "]" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(t.text)
+	if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '$' {
+		return false
+	}
+	switch strings.ToUpper(t.text) {
+	case "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "SIMILAR", "TO",
+		"BETWEEN", "ESCAPE", "GLOB", "MATCH", "REGEXP", "RLIKE", "COLLATE",
+		"AS", "CAST", "USING", "AT", "TIME", "ZONE", "DISTINCT", "ALL", "ANY", "SOME",
+		"CASE", "WHEN", "THEN", "ELSE", "ORDER", "BY", "ASC", "DESC", "NULLS":
+		return false
+	default:
+		return true
+	}
 }
 
 func (c *completer) aliasColumns(line, qualifier string, cursorDepth int) []string {

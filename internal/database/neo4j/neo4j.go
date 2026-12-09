@@ -91,7 +91,7 @@ func (Driver) Syntax() database.Syntax {
 		SlashComments:    true,
 		HelpText:         "Neo4j accepts Cypher statements ending with ;. Press Enter when complete.\n",
 		CompletionWords: strings.Fields(
-			"MATCH OPTIONAL MATCH WHERE RETURN ORDER BY LIMIT SKIP CREATE MERGE DELETE DETACH DELETE SET REMOVE UNWIND CALL YIELD SHOW DATABASES SHOW INDEXES",
+			"MATCH OPTIONAL MATCH WHERE RETURN ORDER BY ASC DESC LIMIT SKIP CREATE MERGE DELETE DETACH DELETE SET REMOVE UNWIND CALL YIELD SHOW DATABASES SHOW INDEXES",
 		),
 	}
 }

@@ -61,7 +61,7 @@ func (Driver) Syntax() database.Syntax {
 	return database.Syntax{
 		HelpText: "OpenObserve accepts SQL queries, SHOW STREAMS, SHOW SCHEMA <stream>, or INGEST <stream> <json> ending with ;.\n",
 		CompletionWords: []string{
-			"SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT",
+			"SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "ASC", "DESC", "LIMIT",
 			"SHOW", "STREAMS", "SCHEMA", "INGEST",
 		},
 	}
