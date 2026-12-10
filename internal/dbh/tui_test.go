@@ -787,3 +787,89 @@ func TestSessionPagerRefreshAndWriteSafety(t *testing.T) {
 		t.Fatal("expected nil refresh callback for write statement with RETURNING")
 	}
 }
+
+func TestTablePagerDetailJSONFieldCopyHelpAndSort(t *testing.T) {
+	cols := []string{"id", "score", "payload"}
+	rows := [][]string{
+		{"10", "2.5", `{"user":{"name":"bob"},"active":true}`},
+		{"2", "NULL", `plain text`},
+		{"1", "10", `[1,2]`},
+	}
+	numberedCols, numberedRows := prependRowNumbers(cols, rows)
+	var buf bytes.Buffer
+	if err := renderTable(&buf, numberedCols, numberedRows, tableNaturalWidth(numberedCols, numberedRows)); err != nil {
+		t.Fatal(err)
+	}
+	m := newTablePagerModel(buf.String(), len(rows), len(cols))
+	m.pinFirstColumn()
+	m.setSourceData(cols, rows)
+	m.Resize(90, 26)
+	var copied string
+	m.copyFn = func(seq string) error {
+		copied = seq
+		return nil
+	}
+
+	// ? opens help overlay and any non-Ctrl-C key closes it.
+	m.HandleKey(tuiKey{kind: keyRune, r: '?'})
+	if !m.helpOpen {
+		t.Fatal("expected ? to open help overlay")
+	}
+	helpRender := m.Render()
+	if !strings.Contains(helpRender, "dbh pager shortcuts") || !strings.Contains(helpRender, "Quick-sort") {
+		t.Fatalf("unexpected help render:\n%s", helpRender)
+	}
+	m.HandleKey(tuiKey{kind: keyEsc})
+	if m.helpOpen {
+		t.Fatal("expected Esc to close help overlay")
+	}
+
+	// Quick-sort (O) sorts numeric column 1 asc -> desc -> cleared.
+	m.HandleKey(tuiKey{kind: keyRune, r: 'O'})
+	if m.sortDir != 1 || m.sortCol != 0 || m.filteredIdx[0] != 2 || m.filteredIdx[2] != 0 {
+		t.Fatalf("expected asc numeric sort on id (1,2,10), got dir=%d col=%d idx=%v", m.sortDir, m.sortCol, m.filteredIdx)
+	}
+	if !strings.Contains(m.Render(), "sort:id ↑") {
+		t.Fatalf("expected sort:id ↑ in header:\n%s", m.Render())
+	}
+	m.HandleKey(tuiKey{kind: keyRune, r: 'O'})
+	if m.sortDir != -1 || m.filteredIdx[0] != 0 || m.filteredIdx[2] != 2 {
+		t.Fatalf("expected desc numeric sort on id (10,2,1), got dir=%d idx=%v", m.sortDir, m.filteredIdx)
+	}
+	m.HandleKey(tuiKey{kind: keyRune, r: 'O'})
+	if m.sortDir != 0 || m.filteredIdx[0] != 0 || m.filteredIdx[1] != 1 {
+		t.Fatalf("expected cleared sort, got dir=%d idx=%v", m.sortDir, m.filteredIdx)
+	}
+
+	// Sort prompt (o) on score column checks numeric ordering with NULL last; Esc clears sort.
+	m.HandleKey(tuiKey{kind: keyRune, r: 'o'})
+	for _, r := range "score" {
+		m.HandleKey(tuiKey{kind: keyRune, r: r})
+	}
+	m.HandleKey(tuiKey{kind: keyEnter})
+	if m.sortDir != 1 || m.sortCol != 1 || m.filteredIdx[0] != 0 || m.filteredIdx[1] != 2 || m.filteredIdx[2] != 1 {
+		t.Fatalf("expected numeric score sort with NULL last (2.5, 10, NULL), got idx=%v", m.filteredIdx)
+	}
+	m.HandleKey(tuiKey{kind: keyEsc})
+	if m.sortDir != 0 {
+		t.Fatalf("expected Esc to clear active sort, got sortDir=%d", m.sortDir)
+	}
+
+	// Detail view: pretty JSON by default, p toggles raw JSON, Tab + c copies selected field.
+	m.HandleKey(tuiKey{kind: keyEnter})
+	pretty := m.Render()
+	if !strings.Contains(pretty, `"name": "bob"`) || !strings.Contains(pretty, "▸ id") {
+		t.Fatalf("expected pretty-printed JSON and selected field marker:\n%s", pretty)
+	}
+	m.HandleKey(tuiKey{kind: keyRune, r: 'p'})
+	raw := m.Render()
+	if !strings.Contains(raw, `{"user":{"name":"bob"},"active":true}`) {
+		t.Fatalf("expected raw JSON after p toggle:\n%s", raw)
+	}
+	m.HandleKey(tuiKey{kind: keyTab})
+	m.HandleKey(tuiKey{kind: keyTab})
+	m.HandleKey(tuiKey{kind: keyRune, r: 'c'})
+	if !strings.HasPrefix(copied, "\x1b]52;c;") || !strings.Contains(m.statusMsg, "Copied payload") {
+		t.Fatalf("expected single-field copy for payload, got copied=%q status=%q", copied, m.statusMsg)
+	}
+}

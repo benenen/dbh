@@ -3,6 +3,7 @@ package dbh
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -126,13 +127,44 @@ func contextTokens(input string, syntax database.Syntax) []sqlToken {
 
 func tokenIs(t sqlToken, word string) bool { return !t.quoted && strings.EqualFold(t.text, word) }
 
+func prevTokenSameDepth(tokens []sqlToken, idx, depth int) (sqlToken, int, bool) {
+	for j := idx - 1; j >= 0; j-- {
+		if tokens[j].depth < depth {
+			return sqlToken{}, -1, false
+		}
+		if tokens[j].depth == depth {
+			return tokens[j], j, true
+		}
+	}
+	return sqlToken{}, -1, false
+}
+
 func tableContext(tokens []sqlToken) bool {
 	if len(tokens) == 0 {
 		return false
 	}
 	last := tokens[len(tokens)-1]
-	if tokenIs(last, "FROM") || tokenIs(last, "JOIN") {
+	if tokenIs(last, "FROM") || tokenIs(last, "JOIN") || tokenIs(last, "UPDATE") || tokenIs(last, "INTO") || tokenIs(last, "TRUNCATE") {
 		return true
+	}
+	if tokenIs(last, "DESCRIBE") || tokenIs(last, "DESC") {
+		return len(tokens) == 1 || (!tokens[len(tokens)-2].quoted && tokens[len(tokens)-2].text == ";")
+	}
+	if tokenIs(last, "TABLE") {
+		if prev, _, ok := prevTokenSameDepth(tokens, len(tokens)-1, last.depth); ok {
+			return tokenIs(prev, "ALTER") || tokenIs(prev, "DROP") || tokenIs(prev, "TRUNCATE")
+		}
+		return false
+	}
+	if tokenIs(last, "EXISTS") {
+		if tIf, idxIf, ok := prevTokenSameDepth(tokens, len(tokens)-1, last.depth); ok && tokenIs(tIf, "IF") {
+			if tTbl, idxTbl, ok := prevTokenSameDepth(tokens, idxIf, last.depth); ok && tokenIs(tTbl, "TABLE") {
+				if tVerb, _, ok := prevTokenSameDepth(tokens, idxTbl, last.depth); ok {
+					return tokenIs(tVerb, "DROP") || tokenIs(tVerb, "ALTER")
+				}
+			}
+		}
+		return false
 	}
 	if last.text != "," {
 		return false
@@ -152,6 +184,31 @@ func tableContext(tokens []sqlToken) bool {
 		}
 	}
 	return false
+}
+
+func clauseContinuationWords(tokens []sqlToken) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	last := tokens[len(tokens)-1]
+	if last.quoted {
+		return nil
+	}
+	switch strings.ToUpper(last.text) {
+	case "ORDER", "GROUP", "PARTITION":
+		return []string{"BY"}
+	case "LEFT", "RIGHT", "FULL":
+		return []string{"JOIN", "OUTER"}
+	case "INNER", "CROSS", "OUTER", "NATURAL":
+		return []string{"JOIN"}
+	case "IS":
+		return []string{"NULL", "NOT", "TRUE", "FALSE"}
+	case "NOT":
+		if len(tokens) >= 2 && tokenIs(tokens[len(tokens)-2], "IS") {
+			return []string{"NULL", "TRUE", "FALSE"}
+		}
+	}
+	return nil
 }
 
 // orderByContextWords returns sort-direction keywords when the tokens immediately
@@ -332,6 +389,123 @@ func (c *completer) aliasColumns(line, qualifier string, cursorDepth int) []stri
 		}
 	}
 	return columns
+}
+
+func (c *completer) columnsForTableName(table string) []string {
+	for name, cols := range c.columns {
+		if strings.EqualFold(name, table) {
+			return cols
+		}
+	}
+	parts := strings.Split(table, ".")
+	short := parts[len(parts)-1]
+	for name, cols := range c.columns {
+		nameParts := strings.Split(name, ".")
+		if strings.EqualFold(name, short) || strings.EqualFold(nameParts[len(nameParts)-1], short) {
+			return cols
+		}
+	}
+	return nil
+}
+
+func (c *completer) scopedColumns(line string, cursorDepth int) []string {
+	tokens := contextTokens(line, c.syntax)
+	var sameDepthCols, outerCols []string
+	for i := 0; i+1 < len(tokens); i++ {
+		t := tokens[i]
+		source := tokenIs(t, "FROM") || tokenIs(t, "JOIN") || tokenIs(t, "UPDATE") || tokenIs(t, "INTO")
+		if !t.quoted && t.text == "," {
+			source = tableContext(tokens[:i+1])
+		}
+		if !source || t.depth > cursorDepth {
+			continue
+		}
+		j := i + 1
+		for j < len(tokens) && (tokenIs(tokens[j], "ONLY") || tokenIs(tokens[j], "LATERAL")) {
+			j++
+		}
+		if j >= len(tokens) || tokens[j].text == "(" || tokens[j].text == "" {
+			continue
+		}
+		table := tokens[j].text
+		j++
+		for j+1 < len(tokens) && !tokens[j].quoted && tokens[j].text == "." && tokens[j+1].text != "" {
+			table += "." + tokens[j+1].text
+			j += 2
+		}
+		cols := c.columnsForTableName(table)
+		if len(cols) == 0 {
+			continue
+		}
+		if t.depth == cursorDepth {
+			sameDepthCols = append(sameDepthCols, cols...)
+		} else {
+			outerCols = append(outerCols, cols...)
+		}
+	}
+	seen := make(map[string]bool)
+	var result []string
+	for _, list := range [][]string{sameDepthCols, outerCols} {
+		for _, col := range list {
+			key := strings.ToLower(col)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			result = append(result, completionIdentifier(col, c.syntax))
+		}
+	}
+	return result
+}
+
+func columnExpressionContext(tokens []sqlToken) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	last := tokens[len(tokens)-1]
+	if last.quoted {
+		return false
+	}
+	switch strings.ToUpper(last.text) {
+	case "SELECT", "DISTINCT", "WHERE", "AND", "OR", "NOT", "ON", "HAVING", "SET", "BY",
+		"WHEN", "THEN", "ELSE", "CASE", "RETURNING",
+		",", "(", "=", "<", ">", "+", "-", "*", "/", "%", "!", "|":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *completer) allColumns() []string {
+	if len(c.columns) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var cols []string
+	for _, list := range c.columns {
+		for _, col := range list {
+			key := strings.ToLower(col)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			cols = append(cols, completionIdentifier(col, c.syntax))
+		}
+	}
+	sort.Strings(cols)
+	return cols
+}
+
+func isDDLStatement(query string, syntax database.Syntax) bool {
+	if syntax.JSONCommands || syntax.LineCommands || syntax.HTTPCommands || syntax.SlashComments {
+		return false
+	}
+	switch leadingSQLKeyword(query, syntax) {
+	case "CREATE", "ALTER", "DROP", "RENAME":
+		return true
+	default:
+		return false
+	}
 }
 
 func reservedAlias(t sqlToken) bool {

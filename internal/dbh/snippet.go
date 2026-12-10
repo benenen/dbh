@@ -357,6 +357,23 @@ func parseVarAssignmentsMode(items []string, stripQuotes bool) (map[string]strin
 	return vars, nil
 }
 
+func snippetVarNames(query string) []string {
+	matches := snippetVarPattern.FindAllStringSubmatch(query, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	vars := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if seen[m[1]] {
+			continue
+		}
+		seen[m[1]] = true
+		vars = append(vars, m[1])
+	}
+	return vars
+}
+
 func renderSnippetTemplate(query string, vars map[string]string) (string, error) {
 	missingSet := map[string]bool{}
 	matches := snippetVarPattern.FindAllStringSubmatch(query, -1)

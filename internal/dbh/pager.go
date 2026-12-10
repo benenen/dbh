@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -114,6 +115,13 @@ type tablePagerModel struct {
 	filterQuery    string
 	saving         bool
 	savePath       string
+	sorting        bool
+	sortInput      string
+	sortCol        int
+	sortDir        int
+	detailRawJSON  bool
+	detailField    int
+	helpOpen       bool
 	statusMsg      string
 	copyFn         func(string) error
 	refreshFn      func() (pagerSnapshot, error)
@@ -226,6 +234,122 @@ func (m *tablePagerModel) prevColOffset() int {
 	return 0
 }
 
+func isEmptyOrNullCell(s string) bool {
+	return s == "" || strings.EqualFold(s, "NULL")
+}
+
+func compareNonNullCells(a, b string) int {
+	if fa, errA := strconv.ParseFloat(strings.TrimSpace(a), 64); errA == nil && !math.IsNaN(fa) && !math.IsInf(fa, 0) {
+		if fb, errB := strconv.ParseFloat(strings.TrimSpace(b), 64); errB == nil && !math.IsNaN(fb) && !math.IsInf(fb, 0) {
+			if c := cmp.Compare(fa, fb); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		}
+	}
+	if c := cmp.Compare(strings.ToLower(a), strings.ToLower(b)); c != 0 {
+		return c
+	}
+	return cmp.Compare(a, b)
+}
+
+func (m *tablePagerModel) applySort() {
+	if m.sortDir == 0 || m.sortCol < 0 || m.sortCol >= len(m.rawCols) {
+		return
+	}
+	col := m.sortCol
+	dir := m.sortDir
+	slices.SortStableFunc(m.filteredIdx, func(i, j int) int {
+		var va, vb string
+		if col < len(m.rawRows[i]) {
+			va = m.rawRows[i][col]
+		}
+		if col < len(m.rawRows[j]) {
+			vb = m.rawRows[j][col]
+		}
+		aNull, bNull := isEmptyOrNullCell(va), isEmptyOrNullCell(vb)
+		if aNull != bNull {
+			if aNull {
+				return 1
+			}
+			return -1
+		}
+		if aNull && bNull {
+			return 0
+		}
+		return dir * compareNonNullCells(va, vb)
+	})
+}
+
+func (m *tablePagerModel) focusedCol() int {
+	if len(m.rawCols) == 0 {
+		return 0
+	}
+	col := 0
+	for i, off := range m.colOffsets {
+		if m.xOffset >= off {
+			col = i + 1
+		}
+	}
+	return min(col, len(m.rawCols)-1)
+}
+
+func (m *tablePagerModel) resolveSortCol(input string) (int, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" || len(m.rawCols) == 0 {
+		return -1, fmt.Errorf("column name or number required")
+	}
+	for i, col := range m.rawCols {
+		if strings.EqualFold(col, trimmed) {
+			return i, nil
+		}
+	}
+	numText := strings.TrimPrefix(trimmed, "#")
+	if n, err := strconv.Atoi(numText); err == nil {
+		if n >= 1 && n <= len(m.rawCols) {
+			return n - 1, nil
+		}
+		return -1, fmt.Errorf("column #%d out of range (1..%d)", n, len(m.rawCols))
+	}
+	lower := strings.ToLower(trimmed)
+	for i, col := range m.rawCols {
+		if strings.HasPrefix(strings.ToLower(col), lower) {
+			return i, nil
+		}
+	}
+	for i, col := range m.rawCols {
+		if strings.Contains(strings.ToLower(col), lower) {
+			return i, nil
+		}
+	}
+	return -1, fmt.Errorf("unknown column %q", trimmed)
+}
+
+func (m *tablePagerModel) cycleSortColumn(col int) {
+	if col < 0 || col >= len(m.rawCols) {
+		return
+	}
+	if m.sortDir != 0 && m.sortCol == col {
+		if m.sortDir == 1 {
+			m.sortDir = -1
+		} else {
+			m.sortDir = 0
+		}
+	} else {
+		m.sortCol = col
+		m.sortDir = 1
+	}
+	m.rebuildFilteredTable()
+	switch m.sortDir {
+	case 1:
+		m.statusMsg = fmt.Sprintf("Sorted by %s ↑", m.rawCols[m.sortCol])
+	case -1:
+		m.statusMsg = fmt.Sprintf("Sorted by %s ↓", m.rawCols[m.sortCol])
+	default:
+		m.statusMsg = "Sort cleared"
+	}
+}
+
 func (m *tablePagerModel) rebuildFilteredTable() {
 	q := strings.ToLower(strings.TrimSpace(m.filterQuery))
 	m.filteredIdx = m.filteredIdx[:0]
@@ -245,6 +369,7 @@ func (m *tablePagerModel) rebuildFilteredTable() {
 			m.filteredIdx = append(m.filteredIdx, i)
 		}
 	}
+	m.applySort()
 	numberedCols := make([]string, len(m.rawCols)+1)
 	numberedCols[0] = "No"
 	copy(numberedCols[1:], m.rawCols)
@@ -323,12 +448,7 @@ func (m *tablePagerModel) saveVisible(path string) error {
 	return writeAtomicFile(path, buf.Bytes())
 }
 
-func (m *tablePagerModel) copyRow(visibleIdx int) {
-	if visibleIdx < 0 || visibleIdx >= len(m.filteredIdx) {
-		return
-	}
-	origIdx := m.filteredIdx[visibleIdx]
-	text := strings.Join(m.rawRows[origIdx], "\t")
+func (m *tablePagerModel) copyText(text, label string) {
 	seq := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
 	if m.copyFn != nil {
 		if err := m.copyFn(seq); err != nil {
@@ -336,12 +456,44 @@ func (m *tablePagerModel) copyRow(visibleIdx int) {
 			return
 		}
 	}
-	m.statusMsg = fmt.Sprintf("Copied row %d", origIdx+1)
+	m.statusMsg = label
 }
 
-func (m *tablePagerModel) detailLines() []string {
+func (m *tablePagerModel) copyRow(visibleIdx int) {
+	if visibleIdx < 0 || visibleIdx >= len(m.filteredIdx) {
+		return
+	}
+	origIdx := m.filteredIdx[visibleIdx]
+	m.copyText(strings.Join(m.rawRows[origIdx], "\t"), fmt.Sprintf("Copied row %d", origIdx+1))
+}
+
+func (m *tablePagerModel) copyField(visibleIdx, colIdx int) {
+	if visibleIdx < 0 || visibleIdx >= len(m.filteredIdx) || colIdx < 0 || colIdx >= len(m.rawCols) {
+		return
+	}
+	origIdx := m.filteredIdx[visibleIdx]
+	val := ""
+	if colIdx < len(m.rawRows[origIdx]) {
+		val = m.rawRows[origIdx][colIdx]
+	}
+	m.copyText(val, fmt.Sprintf("Copied %s", m.rawCols[colIdx]))
+}
+
+func prettyJSONCell(val string) (string, bool) {
+	trimmed := strings.TrimSpace(val)
+	if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return val, false
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, []byte(trimmed), "", "  "); err != nil {
+		return val, false
+	}
+	return buf.String(), true
+}
+
+func (m *tablePagerModel) detailLayout() ([]string, []int) {
 	if len(m.filteredIdx) == 0 || m.detailRow < 0 || m.detailRow >= len(m.filteredIdx) {
-		return nil
+		return nil, nil
 	}
 	row := m.rawRows[m.filteredIdx[m.detailRow]]
 	colW := 0
@@ -349,25 +501,41 @@ func (m *tablePagerModel) detailLines() []string {
 		colW = max(colW, uniseg.StringWidth(col))
 	}
 	colW = min(colW, max(12, m.width/3))
-	valW := max(12, m.width-colW-4)
+	valW := max(12, m.width-colW-6)
 	var lines []string
+	fieldStarts := make([]int, len(m.rawCols))
 	for i, col := range m.rawCols {
+		fieldStarts[i] = len(lines)
 		val := ""
 		if i < len(row) {
 			val = row[i]
+		}
+		if !m.detailRawJSON {
+			if formatted, ok := prettyJSONCell(val); ok {
+				val = formatted
+			}
 		}
 		wrapped := wrapCell(val, valW)
 		if len(wrapped) == 0 {
 			wrapped = []string{""}
 		}
+		marker := "  "
+		if i == m.detailField {
+			marker = "▸ "
+		}
 		label := sliceColumns(col, 0, colW)
 		pad := strings.Repeat(" ", max(0, colW-uniseg.StringWidth(label)))
-		lines = append(lines, label+pad+" │ "+wrapped[0])
-		blank := strings.Repeat(" ", colW) + " │ "
+		lines = append(lines, marker+label+pad+" │ "+wrapped[0])
+		blank := "  " + strings.Repeat(" ", colW) + " │ "
 		for _, extra := range wrapped[1:] {
 			lines = append(lines, blank+extra)
 		}
 	}
+	return lines, fieldStarts
+}
+
+func (m *tablePagerModel) detailLines() []string {
+	lines, _ := m.detailLayout()
 	return lines
 }
 
@@ -582,11 +750,58 @@ func (m *tablePagerModel) refreshData() {
 }
 
 func (m *tablePagerModel) HandleKey(k tuiKey) bool {
-	if !m.searching && !m.filtering && !m.saving {
+	if m.helpOpen {
+		if k.kind == keyCtrlC {
+			return true
+		}
+		m.helpOpen = false
+		return false
+	}
+	if !m.searching && !m.filtering && !m.saving && !m.sorting {
 		m.statusMsg = ""
 	}
 	if m.detailOpen {
 		return m.handleDetailKey(k)
+	}
+	if m.sorting {
+		switch k.kind {
+		case keyCtrlC:
+			return true
+		case keyEsc:
+			m.sorting = false
+			m.sortInput = ""
+		case keyEnter:
+			input := strings.TrimSpace(m.sortInput)
+			m.sorting = false
+			m.sortInput = ""
+			if input == "" {
+				if m.sortDir != 0 {
+					m.sortDir = 0
+					m.rebuildFilteredTable()
+					m.statusMsg = "Sort cleared"
+				} else {
+					m.cycleSortColumn(m.focusedCol())
+				}
+			} else if col, err := m.resolveSortCol(input); err != nil {
+				m.statusMsg = "Sort: " + err.Error()
+			} else {
+				m.cycleSortColumn(col)
+			}
+		case keyBackspace:
+			if m.sortInput != "" {
+				_, size := utf8.DecodeLastRuneInString(m.sortInput)
+				m.sortInput = m.sortInput[:len(m.sortInput)-size]
+			}
+		case keyCtrlU:
+			m.sortInput = ""
+		case keyCtrlW:
+			if m.sortInput != "" {
+				m.sortInput = string(deleteLastWordRunes([]rune(m.sortInput)))
+			}
+		case keyRune:
+			m.sortInput += string(k.r)
+		}
+		return false
 	}
 	if m.filtering {
 		switch k.kind {
@@ -693,10 +908,17 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 			m.rebuildFilteredTable()
 			return false
 		}
+		if m.sortDir != 0 {
+			m.sortDir = 0
+			m.rebuildFilteredTable()
+			m.statusMsg = "Sort cleared"
+			return false
+		}
 		return true
 	case keyEnter:
 		if len(m.filteredIdx) > 0 && len(m.rawCols) > 0 {
 			m.detailRow = m.topVisibleRow()
+			m.detailField = 0
 			m.detailYOffset = 0
 			m.detailOpen = true
 		}
@@ -731,8 +953,21 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		case 'v':
 			if len(m.filteredIdx) > 0 && len(m.rawCols) > 0 {
 				m.detailRow = m.topVisibleRow()
+				m.detailField = 0
 				m.detailYOffset = 0
 				m.detailOpen = true
+			}
+			return false
+		case '?':
+			m.helpOpen = true
+			return false
+		case 'o':
+			m.sorting = true
+			m.sortInput = ""
+			return false
+		case 'O':
+			if len(m.rawCols) > 0 {
+				m.cycleSortColumn(m.focusedCol())
 			}
 			return false
 		case '&':
@@ -794,8 +1029,23 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 	return false
 }
 
+func (m *tablePagerModel) ensureDetailFieldVisible(lines []string, fieldStarts []int) {
+	if len(fieldStarts) == 0 || m.detailField < 0 || m.detailField >= len(fieldStarts) {
+		return
+	}
+	vh := m.viewHeight()
+	maxOff := max(0, len(lines)-vh)
+	start := fieldStarts[m.detailField]
+	if start < m.detailYOffset {
+		m.detailYOffset = start
+	} else if start >= m.detailYOffset+vh {
+		m.detailYOffset = min(maxOff, start)
+	}
+	m.detailYOffset = min(max(0, m.detailYOffset), maxOff)
+}
+
 func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
-	lines := m.detailLines()
+	lines, fieldStarts := m.detailLayout()
 	maxOff := max(0, len(lines)-m.viewHeight())
 	switch k.kind {
 	case keyCtrlC:
@@ -814,12 +1064,24 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 	case keyLeft:
 		if m.detailRow > 0 {
 			m.detailRow--
+			m.detailField = 0
 			m.detailYOffset = 0
 		}
 	case keyRight:
 		if m.detailRow < len(m.filteredIdx)-1 {
 			m.detailRow++
+			m.detailField = 0
 			m.detailYOffset = 0
+		}
+	case keyTab:
+		if len(m.rawCols) > 0 {
+			m.detailField = (m.detailField + 1) % len(m.rawCols)
+			m.ensureDetailFieldVisible(lines, fieldStarts)
+		}
+	case keyShiftTab:
+		if len(m.rawCols) > 0 {
+			m.detailField = (m.detailField - 1 + len(m.rawCols)) % len(m.rawCols)
+			m.ensureDetailFieldVisible(lines, fieldStarts)
 		}
 	case keyF5:
 		m.refreshData()
@@ -829,6 +1091,9 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 		case 'q', 'Q', 'v':
 			m.detailOpen = false
 			return false
+		case '?':
+			m.helpOpen = true
+			return false
 		case 'k':
 			m.detailYOffset = max(0, m.detailYOffset-1)
 		case 'j':
@@ -836,18 +1101,84 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 		case 'h':
 			if m.detailRow > 0 {
 				m.detailRow--
+				m.detailField = 0
 				m.detailYOffset = 0
 			}
 		case 'l':
 			if m.detailRow < len(m.filteredIdx)-1 {
 				m.detailRow++
+				m.detailField = 0
 				m.detailYOffset = 0
+			}
+		case ']':
+			if len(m.rawCols) > 0 {
+				m.detailField = (m.detailField + 1) % len(m.rawCols)
+				m.ensureDetailFieldVisible(lines, fieldStarts)
+			}
+		case '[':
+			if len(m.rawCols) > 0 {
+				m.detailField = (m.detailField - 1 + len(m.rawCols)) % len(m.rawCols)
+				m.ensureDetailFieldVisible(lines, fieldStarts)
+			}
+		case 'c':
+			m.copyField(m.detailRow, m.detailField)
+		case 'p':
+			m.detailRawJSON = !m.detailRawJSON
+			newLines := m.detailLines()
+			newMax := max(0, len(newLines)-m.viewHeight())
+			m.detailYOffset = min(m.detailYOffset, newMax)
+			if m.detailRawJSON {
+				m.statusMsg = "Raw JSON"
+			} else {
+				m.statusMsg = "Pretty JSON"
 			}
 		case 'y':
 			m.copyRow(m.detailRow)
 		}
 	}
 	return false
+}
+
+func (m *tablePagerModel) renderHelp() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\x1b[1;36m%s\x1b[0m\n", sliceColumns("dbh pager shortcuts", 0, m.width))
+	helpLines := []string{
+		"Navigation",
+		"  ↑/↓ or j/k       Scroll rows vertically",
+		"  PgUp/PgDn/Space  Page up / down",
+		"  g / G            Jump to top / bottom",
+		"  ←/→ or h/l       Scroll horizontally",
+		"  H / L            Jump half-screen left / right",
+		"  Tab / Shift-Tab  Next / previous column (also w / b)",
+		"  0 / ^ / $        First / last column",
+		"",
+		"Search, Filter & Sort",
+		"  /                Search text (n / N next / prev match)",
+		"  &                Filter rows by substring",
+		"  o                Sort by column name or #number (empty clears/cycles)",
+		"  O                Quick-sort focused column (asc → desc → clear)",
+		"  Esc              Clear search → filter → sort → exit pager",
+		"",
+		"Row Detail & Actions",
+		"  Enter or v       Open row detail view",
+		"  Tab / [ / ]      Select field in detail view",
+		"  c / y            Copy selected field / copy full row (OSC 52)",
+		"  p                Toggle pretty-print JSON in detail view",
+		"  s                Export visible rows (.csv / .tsv / .json)",
+		"  F5               Refresh query results (when available)",
+		"  ? / q            Toggle help / quit pager",
+	}
+	vh := m.viewHeight()
+	end := min(len(helpLines), vh)
+	for i := 0; i < end; i++ {
+		b.WriteString(sliceColumns(helpLines[i], 0, m.width))
+		b.WriteByte('\n')
+	}
+	for i := end; i < vh; i++ {
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "\x1b[2m%s\x1b[0m", sliceColumns("Press any key to close help", 0, m.width))
+	return b.String()
 }
 
 func (m *tablePagerModel) renderDetail() string {
@@ -874,9 +1205,9 @@ func (m *tablePagerModel) renderDetail() string {
 	for i := end - off; i < vh; i++ {
 		b.WriteByte('\n')
 	}
-	footer := "↑↓/jk scroll • ←→/hl prev/next row • y copy • Esc/Enter/q back"
+	footer := "↑↓/jk scroll • ←→/hl row • Tab field • c copy • y row • p json • ? help • Esc back"
 	if m.refreshFn != nil {
-		footer = "↑↓/jk scroll • ←→/hl prev/next row • y copy • F5 refresh • Esc/Enter/q back"
+		footer = "F5 refresh • " + footer
 	}
 	if m.statusMsg != "" {
 		footer = m.statusMsg + " • " + footer
@@ -886,6 +1217,9 @@ func (m *tablePagerModel) renderDetail() string {
 }
 
 func (m *tablePagerModel) Render() string {
+	if m.helpOpen {
+		return m.renderHelp()
+	}
 	if m.detailOpen {
 		return m.renderDetail()
 	}
@@ -896,6 +1230,13 @@ func (m *tablePagerModel) Render() string {
 	}
 	if m.filterQuery != "" {
 		header += fmt.Sprintf(" • filter:%q", m.filterQuery)
+	}
+	if m.sortDir != 0 && m.sortCol >= 0 && m.sortCol < len(m.rawCols) {
+		arrow := "↑"
+		if m.sortDir < 0 {
+			arrow = "↓"
+		}
+		header += fmt.Sprintf(" • sort:%s %s", m.rawCols[m.sortCol], arrow)
 	}
 	if m.truncated {
 		header += " • truncated"
@@ -920,6 +1261,12 @@ func (m *tablePagerModel) Render() string {
 	}
 	for i := pinned + (end - start); i < vh; i++ {
 		b.WriteByte('\n')
+	}
+	if m.sorting {
+		prompt := "Sort (col name or #1..N, empty clears): " + m.sortInput
+		hint := sliceColumns(" • Enter sort • Esc cancel", 0, max(0, m.width-uniseg.StringWidth(prompt)))
+		fmt.Fprintf(&b, "%s\x1b[2m%s\x1b[0m", sliceColumns(prompt, 0, m.width), hint)
+		return b.String()
 	}
 	if m.filtering {
 		prompt := "&" + m.filterQuery
@@ -962,7 +1309,7 @@ func (m *tablePagerModel) Render() string {
 		if m.refreshFn != nil {
 			refreshHint = "F5 refresh • "
 		}
-		footer = fmt.Sprintf("%s • col +%d • %s↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • s save • y copy • drag to select • q back", pct, m.xOffset, refreshHint)
+		footer = fmt.Sprintf("%s • col +%d • %s↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • o/O sort • s save • y copy • ? help • q back", pct, m.xOffset, refreshHint)
 	}
 	fmt.Fprintf(&b, "\x1b[2m%s\x1b[0m", sliceColumns(footer, 0, m.width))
 	return b.String()

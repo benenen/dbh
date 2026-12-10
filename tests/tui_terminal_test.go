@@ -188,9 +188,9 @@ func TestTerminalMetaCommandsAndHistoryDelete(t *testing.T) {
 
 	dir := t.TempDir()
 	outPath := filepath.Join(dir, "out.txt")
-	term.exchange("\\o "+outPath+"\r", "Output redirected")
-	term.exchange("SELECT name FROM users ORDER BY id;\r", "demo/main> ")
-	term.exchange("\\o\r", "Output restored")
+	term.exchange("\\o "+outPath+"\r", "[>out.txt]> ")
+	term.exchange("SELECT name FROM users ORDER BY id;\r", "[>out.txt]> ")
+	term.exchange("\\o\r", "demo/main> ")
 	rawOut, err := os.ReadFile(outPath)
 	if err != nil {
 		t.Fatal(err)

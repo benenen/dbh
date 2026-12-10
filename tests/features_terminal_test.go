@@ -112,3 +112,57 @@ func TestTerminalOrderByCompletion(t *testing.T) {
 
 	term.exit("\\q\r")
 }
+
+func TestTerminalInteractiveUXImprovements(t *testing.T) {
+	f := newFixture(t)
+	f.sql(`CREATE TABLE users(id INTEGER PRIMARY KEY, user_email TEXT);
+		CREATE TABLE docs(id INTEGER, payload TEXT);
+		INSERT INTO users VALUES (1, 'a@example.com'), (2, 'b@example.com');
+		INSERT INTO docs VALUES (10, '{"k":"val_ten"}'), (2, '{"k":"val_two"}');`, "--no-history")
+
+	term := f.terminal("--no-history")
+
+	// 1. Live completion for UPDATE, clause continuation, \explain, and scoped column priority.
+	term.exchange("UPDATE ")
+	contains(t, term.exchange("us", "users"), "users")
+	term.exchange("\x03", "demo/main> ")
+
+	term.exchange("SELECT * FROM users ORDER")
+	contains(t, term.exchange(" ", "BY"), "BY")
+	term.exchange("\x03", "demo/main> ")
+
+	term.exchange("\\explain SELECT * FROM ")
+	contains(t, term.exchange("us", "users"), "users")
+	term.exchange("\x03", "demo/main> ")
+
+	// 2. DDL auto-refresh makes new table/column available without \refresh.
+	term.exchange("CREATE TABLE fresh_notes(note_body TEXT);\r", "Time:")
+	term.exchange("SELECT * FROM ")
+	contains(t, term.exchange("fresh", "fresh_notes"), "fresh_notes")
+	term.exchange("\x03", "demo/main> ")
+	term.exchange("SELECT * FROM fresh_notes WHERE ")
+	contains(t, term.exchange("note_", "note_body"), "note_body")
+	term.exchange("\x03", "demo/main> ")
+
+	// 3. [TX] prompt badge, \format display without args, and unknown command suggestion.
+	term.exchange("BEGIN;\r", "[TX]> ")
+	term.exchange("ROLLBACK;\r", "demo/main> ")
+	contains(t, term.exchange("\\format\r", "Format: json"), "Format: json")
+	contains(t, term.exchange("\\desc\r", "Did you mean \\describe?"), "Did you mean \\describe?")
+
+	// 4. Pager ? help overlay, O sort, and detail JSON pretty-print + c field copy.
+	term.exchange("\\format table\r", "demo/main> ")
+	term.exchange("\\pager on\r", "demo/main> ")
+	term.exchange("SELECT id, payload FROM docs ORDER BY id DESC;\r", "dbh results (2 rows")
+	contains(t, term.exchange("?", "dbh pager shortcuts"), "Quick-sort")
+	term.exchange("\x1b", "dbh results (2 rows")
+	contains(t, term.exchange("O", "sort:id ↑"), "sort:id")
+	detail := term.exchange("\r", `"k": "val_two"`)
+	contains(t, detail, "▸ id")
+	term.exchange("\t")
+	contains(t, term.exchange("c", "Copied payload"), "Copied payload")
+	term.exchange("\x1b", "dbh results (2 rows")
+	term.exchange("q", "demo/main> ")
+
+	term.exit("\\q\r")
+}

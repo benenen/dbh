@@ -1,6 +1,8 @@
 package dbh
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -306,8 +308,8 @@ func TestOrderByCompletionContext(t *testing.T) {
 		{"SELECT * FROM users ORDER BY LOWER(name)", -1, nil, ""},
 		{`SELECT * FROM users ORDER BY "name"`, -1, nil, ""},
 		{"SELECT * FROM users ORDER BY id + ", -1, nil, ""},
-		{"SELECT * FROM users ORDER BY id IS ", -1, nil, ""},
-		{"SELECT * FROM users ORDER BY id IS NOT ", -1, nil, ""},
+		{"SELECT * FROM users ORDER BY id IS ", -1, []string{"NULL", "NOT", "TRUE", "FALSE"}, ""},
+		{"SELECT * FROM users ORDER BY id IS NOT ", -1, []string{"NULL", "TRUE", "FALSE"}, ""},
 		{"SELECT * FROM users ORDER BY id COLLATE ", -1, nil, ""},
 		{"SELECT * FROM users ORDER BY CASE WHEN id ", -1, nil, ""},
 		{"SELECT * FROM users ORDER BY COALESCE(a, b ", -1, nil, ""},
@@ -351,6 +353,133 @@ func TestOrderByCompletionContext(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("%q: expected %q in fallthrough candidates %q", tt.sql, tt.want, got)
+		}
+	}
+}
+
+func TestCompletionErgonomicsAndContext(t *testing.T) {
+	c := &completer{
+		words:    []string{"SELECT", "FROM", "WHERE", "UPDATE", "SET", "ORDER", "BY", "JOIN", "CREATE", "NATURAL", "users", "orders", "alpha_col", "name", "user_email", "order_total"},
+		tables:   []string{"users", "orders"},
+		snippets: []string{"find_user"},
+		snippetVars: map[string][]string{
+			"find_user": {"min_id", "status"},
+		},
+		columns: map[string][]string{
+			"users":  {"user_email", "id", "name"},
+			"orders": {"order_total", "user_id"},
+		},
+	}
+
+	// Column/expression position prioritizes schema columns ahead of keywords (e.g. name before NATURAL).
+	got, _ := c.candidates([]rune("SELECT na"), len("SELECT na"))
+	if len(got) == 0 || got[0] != "name" {
+		t.Fatalf("expected column name ahead of NATURAL at SELECT na, got %q", got)
+	}
+	got, _ = c.candidates([]rune("sel"), len("sel"))
+	if len(got) == 0 || got[0] != "SELECT" {
+		t.Fatalf("expected SELECT first at statement start, got %q", got)
+	}
+
+	// Scoped column priority without aliases.
+	got, prefix := c.candidates([]rune("SELECT * FROM users WHERE user"), len("SELECT * FROM users WHERE user"))
+	if prefix != "user" || len(got) < 2 || got[0] != "user_email" {
+		t.Fatalf("expected scoped column user_email first, got (%q, %q)", got, prefix)
+	}
+	got, _ = c.candidates([]rune("UPDATE orders SET o"), len("UPDATE orders SET o"))
+	if len(got) == 0 || got[0] != "order_total" {
+		t.Fatalf("expected UPDATE scoped column order_total first, got %q", got)
+	}
+	// Multi-table JOIN scopes both tables' columns ahead of unrelated globals.
+	got, _ = c.candidates([]rune("SELECT * FROM users JOIN orders ON u"), len("SELECT * FROM users JOIN orders ON u"))
+	if len(got) < 2 || got[0] != "user_email" || got[1] != "user_id" {
+		t.Fatalf("expected joined table columns first, got %q", got)
+	}
+	// Cursor before FROM still sees trailing FROM table columns.
+	got, _ = c.candidates([]rune("SELECT user FROM users"), len("SELECT user"))
+	if len(got) == 0 || got[0] != "user_email" {
+		t.Fatalf("expected forward FROM table column priority, got %q", got)
+	}
+
+	// Expanded tableContext and clause continuations.
+	for _, tt := range []struct {
+		sql    string
+		want   []string
+		prefix string
+	}{
+		{"UPDATE ", []string{"users", "orders"}, ""},
+		{"INSERT INTO or", []string{"orders"}, "or"},
+		{"ALTER TABLE us", []string{"users"}, "us"},
+		{"DROP TABLE IF EXISTS us", []string{"users"}, "us"},
+		{"TRUNCATE us", []string{"users"}, "us"},
+		{"DESC ", []string{"users", "orders"}, ""},
+		{"ALTER TABLE ", []string{"users", "orders"}, ""},
+		{"CREATE TABLE ", nil, ""},
+		{"SELECT * FROM users GROUP ", []string{"BY"}, ""},
+		{"SELECT * FROM users ORDER ", []string{"BY"}, ""},
+		{"SELECT * FROM users LEFT ", []string{"JOIN", "OUTER"}, ""},
+		{"SELECT * FROM users LEFT OUTER ", []string{"JOIN"}, ""},
+		{"SELECT * FROM users CROSS ", []string{"JOIN"}, ""},
+		{"SELECT * FROM users WHERE id IS ", []string{"NULL", "NOT", "TRUE", "FALSE"}, ""},
+		{"SELECT * FROM users WHERE id IS NOT ", []string{"NULL", "TRUE", "FALSE"}, ""},
+		{`\explain `, []string{"analyze"}, ""},
+		{`\explain SELECT * FROM us`, []string{"users"}, "us"},
+		{`\explain analyze UPDATE or`, []string{"orders"}, "or"},
+		{`\run find_user `, []string{"min_id=", "status="}, ""},
+		{`\run find_user min_id=1 `, []string{"status="}, ""},
+		{`\run find_user min_id=1 st`, []string{"status="}, "st"},
+		{`\snippet run find_user `, []string{"min_id=", "status="}, ""},
+	} {
+		g, p := c.candidates([]rune(tt.sql), len([]rune(tt.sql)))
+		if !reflect.DeepEqual(g, tt.want) || p != tt.prefix {
+			t.Errorf("%q: got (%q, %q), want (%q, %q)", tt.sql, g, p, tt.want, tt.prefix)
+		}
+	}
+
+	// File path completion for \i / \o.
+	tmp := t.TempDir()
+	if err := os.Mkdir(filepath.Join(tmp, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "seed.sql"), []byte("SELECT 1;"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".hidden"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := `\i ` + tmp + string(os.PathSeparator)
+	got, prefix = c.candidates([]rune(cmd), len([]rune(cmd)))
+	wantPaths := []string{
+		filepath.Join(tmp, "seed.sql"),
+		filepath.Join(tmp, "subdir") + string(os.PathSeparator),
+	}
+	if !reflect.DeepEqual(got, wantPaths) || prefix != tmp+string(os.PathSeparator) {
+		t.Fatalf("path completion got (%q, %q), want (%q, %q)", got, prefix, wantPaths, tmp+string(os.PathSeparator))
+	}
+
+	// DDL detection and command typo suggestion.
+	for _, ddl := range []string{"CREATE TABLE t(id INT)", "  /* c */ alter table t add x int", "DROP VIEW v"} {
+		if !isDDLStatement(ddl, database.Syntax{}) {
+			t.Fatalf("expected DDL for %q", ddl)
+		}
+	}
+	for _, nonDDL := range []string{"SELECT * FROM t", "INSERT INTO t VALUES (1)", "BEGIN"} {
+		if isDDLStatement(nonDDL, database.Syntax{}) {
+			t.Fatalf("did not expect DDL for %q", nonDDL)
+		}
+	}
+	for _, tt := range []struct {
+		in   string
+		want string
+	}{
+		{`\desc`, `\describe`},
+		{`\tab`, `\tables`},
+		{`\formt`, `\format`},
+		{`\limti`, `\limit`},
+		{`\zzzzzzz`, ""},
+	} {
+		if got := suggestShellCommand(tt.in); got != tt.want {
+			t.Errorf("suggestShellCommand(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }

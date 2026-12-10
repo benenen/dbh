@@ -38,6 +38,7 @@ func saveHistory(s Store, name, q string) error {
 type completer struct {
 	words, databases, tables, snippets []string
 	columns                            map[string][]string
+	snippetVars                        map[string][]string
 	syntax                             database.Syntax
 }
 
@@ -45,14 +46,76 @@ func (c *completer) refreshSnippets(store Store) {
 	snippets, err := store.loadSnippets()
 	if err != nil {
 		c.snippets = nil
+		c.snippetVars = nil
 		return
 	}
 	names := make([]string, 0, len(snippets))
-	for name := range snippets {
+	vars := make(map[string][]string, len(snippets))
+	for name, sn := range snippets {
 		names = append(names, name)
+		if v := snippetVarNames(sn.Query); len(v) > 0 {
+			vars[name] = v
+		}
 	}
 	sort.Strings(names)
 	c.snippets = names
+	c.snippetVars = vars
+}
+
+func (c *completer) snippetVarCandidates(name string, assigned []string, prefix string) ([]string, string) {
+	if strings.Contains(prefix, "=") {
+		return nil, ""
+	}
+	vars := c.snippetVars[name]
+	if len(vars) == 0 {
+		return nil, ""
+	}
+	used := make(map[string]bool, len(assigned))
+	for _, item := range assigned {
+		if k, _, ok := strings.Cut(item, "="); ok {
+			used[k] = true
+		}
+	}
+	var remaining []string
+	for _, v := range vars {
+		if !used[v] {
+			remaining = append(remaining, v+"=")
+		}
+	}
+	return matching(remaining, prefix), prefix
+}
+
+func cursorParenDepth(tokens []sqlToken) int {
+	depth := 0
+	for _, t := range tokens {
+		if t.text == "(" {
+			depth = t.depth + 1
+		} else {
+			depth = t.depth
+		}
+	}
+	return depth
+}
+
+func mergeCandidateLists(lists ...[]string) []string {
+	normalize := func(s string) string {
+		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '`' && s[len(s)-1] == '`')) {
+			s = s[1 : len(s)-1]
+		}
+		return strings.ToLower(s)
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, list := range lists {
+		for _, item := range list {
+			k := normalize(item)
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, item)
+			}
+		}
+	}
+	return out
 }
 
 func (c *completer) candidates(line []rune, pos int) ([]string, string) {
@@ -66,8 +129,9 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 		if !strings.ContainsAny(arg, " \t") {
 			return matching([]string{"list", "show", "save", "run", "rm"}, arg), arg
 		}
+		hasTrailingSpace := strings.HasSuffix(arg, " ") || strings.HasSuffix(arg, "\t")
 		fields := strings.Fields(arg)
-		if len(fields) == 1 || (len(fields) == 2 && !strings.HasSuffix(arg, " ") && !strings.HasSuffix(arg, "\t")) {
+		if len(fields) == 1 || (len(fields) == 2 && !hasTrailingSpace) {
 			sub := fields[0]
 			if sub == "show" || sub == "run" || sub == "rm" || sub == "remove" {
 				prefix := ""
@@ -77,10 +141,56 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 				return matching(c.snippets, prefix), prefix
 			}
 		}
+		if len(fields) >= 2 && fields[0] == "run" && (len(fields) > 2 || hasTrailingSpace) {
+			prefix := ""
+			assigned := fields[2:]
+			if !hasTrailingSpace {
+				prefix = fields[len(fields)-1]
+				assigned = fields[2 : len(fields)-1]
+			}
+			return c.snippetVarCandidates(fields[1], assigned, prefix)
+		}
 		return nil, ""
+	}
+	if rest, found := strings.CutPrefix(currentLineTrimmed, `\run`); found && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+		arg := strings.TrimLeft(rest, " \t")
+		hasTrailingSpace := strings.HasSuffix(arg, " ") || strings.HasSuffix(arg, "\t")
+		fields := strings.Fields(arg)
+		if len(fields) == 0 || (len(fields) == 1 && !hasTrailingSpace) {
+			return matching(c.snippets, arg), arg
+		}
+		prefix := ""
+		assigned := fields[1:]
+		if !hasTrailingSpace {
+			prefix = fields[len(fields)-1]
+			assigned = fields[1 : len(fields)-1]
+		}
+		return c.snippetVarCandidates(fields[0], assigned, prefix)
+	}
+	if rest, found := strings.CutPrefix(currentLineTrimmed, `\explain`); found && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+		arg := strings.TrimLeft(rest, " \t")
+		if !strings.ContainsAny(arg, " \t") {
+			if arg == "" {
+				return []string{"analyze"}, ""
+			}
+			sqlWords, sqlPrefix := c.candidates([]rune(arg), len([]rune(arg)))
+			if len(matching([]string{"analyze"}, arg)) > 0 {
+				return mergeCandidateLists([]string{"analyze"}, sqlWords), arg
+			}
+			return sqlWords, sqlPrefix
+		}
+		fields := strings.Fields(arg)
+		sqlPart := arg
+		if len(fields) > 0 && strings.EqualFold(fields[0], "analyze") {
+			sqlPart = strings.TrimLeft(arg[len(fields[0]):], " \t")
+		}
+		return c.candidates([]rune(sqlPart), len([]rune(sqlPart)))
 	}
 	if command, name, ok := commandArgument(line[:pos]); ok {
 		// List all valid values as soon as the command argument starts.
+		if command == `\i` || command == `\source` || command == `\o` || command == `\out` {
+			return completeFilePath(name), name
+		}
 		names := c.tables
 		switch command {
 		case `\use`, `\database`:
@@ -95,8 +205,6 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 			names = []string{"off", "0", "100", "500", "1000", "5000"}
 		case `\timeout`:
 			names = []string{"5s", "15s", "30s", "1m", "5m"}
-		case `\run`:
-			names = c.snippets
 		}
 		return matching(names, name), name
 	}
@@ -111,8 +219,10 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 		start--
 	}
 	prefix := string(line[start:pos])
-	if !c.syntax.JSONCommands && !c.syntax.LineCommands && !c.syntax.HTTPCommands && !strings.HasPrefix(prefix, `\`) {
-		before := contextTokens(string(line[:start]), c.syntax)
+	sqlMode := !c.syntax.JSONCommands && !c.syntax.LineCommands && !c.syntax.HTTPCommands && !strings.HasPrefix(prefix, `\`)
+	var before []sqlToken
+	if sqlMode {
+		before = contextTokens(string(line[:start]), c.syntax)
 		if tableContext(before) {
 			matches := matching(c.tables, prefix)
 			for i := range matches {
@@ -122,15 +232,7 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 		}
 		if dot := strings.LastIndex(prefix, "."); dot >= 0 {
 			qualifier, fragment := prefix[:dot], prefix[dot+1:]
-			depth := 0
-			for _, t := range before {
-				if t.text == "(" {
-					depth = t.depth + 1
-				} else {
-					depth = t.depth
-				}
-			}
-			cols := c.aliasColumns(string(line), qualifier, depth)
+			cols := c.aliasColumns(string(line), qualifier, cursorParenDepth(before))
 			matches := matching(cols, fragment)
 			for i := range matches {
 				matches[i] = qualifier + "." + completionIdentifier(matches[i], c.syntax)
@@ -138,6 +240,12 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 			return matches, prefix
 		}
 		if start > 0 && unicode.IsSpace(line[start-1]) {
+			if ctxWords := clauseContinuationWords(before); len(ctxWords) > 0 {
+				matches := matching(ctxWords, prefix)
+				if prefix == "" || len(matches) > 0 {
+					return matches, prefix
+				}
+			}
 			if dirWords := orderByContextWords(before); len(dirWords) > 0 {
 				matches := matching(dirWords, prefix)
 				if prefix == "" || len(matches) > 0 {
@@ -158,7 +266,18 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 			}
 		}
 	}
-	return matching(words, prefix), prefix
+	general := matching(words, prefix)
+	if sqlMode {
+		scopedMatches := matching(c.scopedColumns(string(line), cursorParenDepth(before)), prefix)
+		if columnExpressionContext(before) {
+			colMatches := matching(c.allColumns(), prefix)
+			return mergeCandidateLists(scopedMatches, colMatches, general), prefix
+		}
+		if len(scopedMatches) > 0 {
+			return mergeCandidateLists(scopedMatches, general), prefix
+		}
+	}
+	return general, prefix
 }
 
 func matching(words []string, text string) []string {
@@ -236,7 +355,7 @@ func filterList(items []string, pattern string) []string {
 func commandArgument(line []rune) (command, name string, ok bool) {
 	text := string(line)
 	text = strings.TrimLeft(text[strings.LastIndex(text, "\n")+1:], " \t")
-	for _, command := range []string{`\use`, `\database`, `\tables`, `\describe`, `\indexes`, `\ddl`, `\format`, `\pager`, `\truncate`, `\limit`, `\timeout`, `\run`} {
+	for _, command := range []string{`\use`, `\database`, `\tables`, `\describe`, `\indexes`, `\ddl`, `\format`, `\pager`, `\truncate`, `\limit`, `\timeout`, `\i`, `\source`, `\o`, `\out`} {
 		rest, found := strings.CutPrefix(text, command)
 		if !found || rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
 			continue
@@ -248,6 +367,55 @@ func commandArgument(line []rune) (command, name string, ok bool) {
 		return command, name, true
 	}
 	return "", "", false
+}
+
+func completeFilePath(raw string) []string {
+	sep := string(os.PathSeparator)
+	dirPrefix, base := "", raw
+	if idx := strings.LastIndexAny(raw, `/\`); idx >= 0 {
+		dirPrefix, base = raw[:idx+1], raw[idx+1:]
+	}
+	readDir := dirPrefix
+	switch {
+	case readDir == "":
+		readDir = "."
+	case readDir == "~/" || readDir == `~\`:
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		readDir = home
+	case strings.HasPrefix(readDir, "~/") || strings.HasPrefix(readDir, `~\`):
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		readDir = filepath.Join(home, readDir[2:])
+	}
+	entries, err := os.ReadDir(readDir)
+	if err != nil {
+		return nil
+	}
+	showHidden := strings.HasPrefix(base, ".")
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !showHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if entry.IsDir() {
+			name += sep
+		}
+		names = append(names, name)
+	}
+	matches := matching(names, base)
+	if len(matches) > 200 {
+		matches = matches[:200]
+	}
+	for i := range matches {
+		matches[i] = dirPrefix + matches[i]
+	}
+	return matches
 }
 
 func unique(words []string) []string {
@@ -300,7 +468,72 @@ func (h *sqlHistory) GetLine(pos int) (string, error) {
 func (h *sqlHistory) Len() int  { return len(h.entries) }
 func (h *sqlHistory) Dump() any { return h.entries }
 
-var keywords = strings.Fields(`SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE ALTER DROP JOIN LEFT RIGHT INNER OUTER ON AS AND OR NOT NULL IS IN EXISTS LIKE ILIKE BETWEEN GROUP BY ORDER ASC DESC NULLS HAVING LIMIT OFFSET DISTINCT UNION ALL WITH RETURNING EXPLAIN BEGIN COMMIT ROLLBACK CASE WHEN THEN ELSE END COUNT SUM AVG MIN MAX TRUE FALSE PRIMARY KEY REFERENCES INDEX SHOW DESCRIBE PRAGMA`)
+var keywords = strings.Fields(`SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE ALTER DROP JOIN LEFT RIGHT INNER OUTER CROSS FULL NATURAL USING ON AS AND OR NOT NULL IS IN EXISTS LIKE ILIKE BETWEEN GROUP BY ORDER ASC DESC NULLS HAVING LIMIT OFFSET DISTINCT UNION ALL WITH RECURSIVE INTERSECT EXCEPT RETURNING EXPLAIN BEGIN COMMIT ROLLBACK CASE WHEN THEN ELSE END COUNT SUM AVG MIN MAX COALESCE CAST TRUE FALSE PRIMARY KEY REFERENCES INDEX VIEW DEFAULT UNIQUE CHECK CONSTRAINT FOREIGN CASCADE RESTRICT IF REPLACE TRUNCATE CONFLICT DO NOTHING FETCH FOR COLLATE OVER PARTITION WINDOW SHOW DESCRIBE PRAGMA`)
+
+var shellCommands = []string{
+	`\help`, `\q`, `\quit`, `\database`, `\use`, `\tables`, `\describe`, `\indexes`, `\ddl`,
+	`\history`, `\refresh`, `\clear`, `\format`, `\pager`, `\truncate`, `\limit`, `\timeout`,
+	`\reconnect`, `\o`, `\out`, `\i`, `\source`, `\e`, `\edit`, `\watch`, `\explain`, `\x`,
+	`\run`, `\snippet`,
+}
+
+func suggestShellCommand(input string) string {
+	if !strings.HasPrefix(input, `\`) || len(input) < 2 {
+		return ""
+	}
+	lower := strings.ToLower(input)
+	bestPrefix := ""
+	for _, cmd := range shellCommands {
+		if strings.HasPrefix(strings.ToLower(cmd), lower) {
+			if bestPrefix == "" || len(cmd) < len(bestPrefix) || (len(cmd) == len(bestPrefix) && cmd < bestPrefix) {
+				bestPrefix = cmd
+			}
+		}
+	}
+	if bestPrefix != "" {
+		return bestPrefix
+	}
+	body := []rune(lower[1:])
+	bestCmd := ""
+	bestDist := 3
+	for _, cmd := range shellCommands {
+		target := []rune(strings.ToLower(cmd[1:]))
+		dist := runeEditDistance(body, target)
+		if dist <= 2 && dist < len(target) {
+			if bestCmd == "" || dist < bestDist || (dist == bestDist && cmd < bestCmd) {
+				bestCmd = cmd
+				bestDist = dist
+			}
+		}
+	}
+	return bestCmd
+}
+
+func runeEditDistance(a, b []rune) int {
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	prev := make([]int, len(b)+1)
+	curr := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(b)]
+}
 
 func (c *completer) refresh(ctx context.Context, s *Session) error {
 	c.syntax = s.backend.Syntax()
@@ -309,7 +542,7 @@ func (c *completer) refresh(ctx context.Context, s *Session) error {
 	if native := s.backend.Syntax().CompletionWords; len(native) > 0 {
 		words = append([]string{}, native...)
 	}
-	words = append(words, `\help`, `\q`, `\database`, `\use`, `\tables`, `\describe`, `\indexes`, `\ddl`, `\history`, `\refresh`, `\clear`, `\format`, `\pager`, `\truncate`, `\limit`, `\timeout`, `\reconnect`, `\o`, `\out`, `\i`, `\source`, `\e`, `\edit`, `\watch`, `\explain`, `\x`, `\run`, `\snippet`)
+	words = append(words, shellCommands...)
 	// SQLite has no database list; \use then offers no candidates.
 	c.databases, _ = s.Databases(ctx)
 	tables, err := s.Tables(ctx)
@@ -375,7 +608,7 @@ Ctrl-C clears input; Ctrl-D exits.
 \history [PATTERN]  Show SQL history
 \refresh            Refresh schema completion (use after DDL)
 \clear              Clear pending query
-\format table|csv|json|tsv  Change output format
+\format [table|csv|json|tsv]  Show or change output format
 \pager auto|on|off  Scroll wide/tall table results in an interactive pager
 \truncate [N|off]   Limit cell display width (table defaults to 200)
 \limit [N|off]      Limit rows returned per query (defaults to 1000; 0/off for unlimited)
@@ -625,6 +858,12 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 		if strings.EqualFold(p.Env, "prod") {
 			badges += "[PROD]"
 		}
+		if tx.active() {
+			badges += "[TX]"
+		}
+		if outFilePath != "" {
+			badges += "[>" + filepath.Base(outFilePath) + "]"
+		}
 		if badges != "" {
 			label += " " + badges
 		}
@@ -695,6 +934,9 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 			if strings.TrimSpace(line) != "" {
 				_, _ = fmt.Fprintln(errOut, "Discarded unfinished SQL.")
 			}
+			if tx.active() {
+				_, _ = fmt.Fprintln(errOut, "Warning: exiting with an active uncommitted transaction (changes may be rolled back).")
+			}
 			return nil
 		}
 		if err != nil {
@@ -705,6 +947,9 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 			fields := strings.Fields(line)
 			switch fields[0] {
 			case `\q`, `\quit`:
+				if tx.active() {
+					_, _ = fmt.Fprintln(errOut, "Warning: exiting with an active uncommitted transaction (changes may be rolled back).")
+				}
 				return nil
 			case `\help`:
 				help := shellHelp
@@ -815,8 +1060,10 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					}
 				}
 			case `\format`:
-				if len(fields) != 2 || !validFormat(fields[1]) {
-					_, _ = fmt.Fprintln(errOut, `Usage: \format table|csv|json|tsv`)
+				if len(fields) == 1 {
+					_, _ = fmt.Fprintln(out, "Format:", format)
+				} else if len(fields) != 2 || !validFormat(fields[1]) {
+					_, _ = fmt.Fprintln(errOut, `Usage: \format [table|csv|json|tsv]`)
 				} else {
 					format = fields[1]
 				}
@@ -1128,7 +1375,9 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 				if strings.TrimSpace(rem) != "" {
 					stmts = append(stmts, rem)
 				}
+				needsRefresh := false
 				for _, stmt := range stmts {
+					prevDB := s.CurrentDatabase
 					stopSpinner := startSpinner(errOut, "Running query")
 					s.BeforeOutput = stopSpinner
 					execErr, interrupted := runInterruptible(ctx, func(qCtx context.Context) error {
@@ -1146,6 +1395,14 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 						break
 					}
 					tx.observe(stmt, s.syntax())
+					if _, use, _ := parseUseDatabase(stmt, s.backend.Syntax()); use || s.CurrentDatabase != prevDB || isDDLStatement(stmt, s.backend.Syntax()) {
+						needsRefresh = true
+					}
+				}
+				if needsRefresh {
+					if err := c.refresh(ctx, s); err != nil {
+						_, _ = fmt.Fprintln(errOut, "Schema completion unavailable:", err)
+					}
 				}
 			case `\e`, `\edit`:
 				seed := strings.TrimSpace(resume)
@@ -1214,7 +1471,11 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 					}
 				}
 			default:
-				_, _ = fmt.Fprintln(errOut, "Unknown command. Type \\help.")
+				if suggestion := suggestShellCommand(fields[0]); suggestion != "" {
+					_, _ = fmt.Fprintf(errOut, "Unknown command %s. Did you mean %s? Type \\help.\n", fields[0], suggestion)
+				} else {
+					_, _ = fmt.Fprintln(errOut, "Unknown command. Type \\help.")
+				}
 			}
 			if resume != "" {
 				rl.Line().Set([]rune(resume)...)
@@ -1258,7 +1519,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 				break
 			}
 			tx.observe(q, s.syntax())
-			if _, use, _ := parseUseDatabase(q, s.backend.Syntax()); use || s.CurrentDatabase != prevDB {
+			if _, use, _ := parseUseDatabase(q, s.backend.Syntax()); use || s.CurrentDatabase != prevDB || isDDLStatement(q, s.backend.Syntax()) {
 				if err := c.refresh(ctx, s); err != nil {
 					_, _ = fmt.Fprintln(errOut, "Schema completion unavailable:", err)
 				}

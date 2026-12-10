@@ -255,9 +255,9 @@ func TestTerminalDriversInteractive(t *testing.T) {
 
 			term.exchange("\\pager off\r", term.prompt)
 			outPath := filepath.Join(t.TempDir(), "out.txt")
-			term.exchange("\\o "+outPath+"\r", "Output redirected")
-			term.exchange(tc.query+"\r", term.prompt)
-			term.exchange("\\o\r", "Output restored")
+			term.exchange("\\o "+outPath+"\r", "[>out.txt]> ")
+			term.exchange(tc.query+"\r", "[>out.txt]> ")
+			term.exchange("\\o\r", term.prompt)
 			rawOut, err := os.ReadFile(outPath)
 			if err != nil {
 				t.Fatal(err)
