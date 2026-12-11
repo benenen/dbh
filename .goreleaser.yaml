@@ -18,7 +18,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -X github.com/benenen/dbh/internal/dbh.version={{ .Version }}
+      - -s -w -X github.com/benenen/dbh/internal/dbh.version=v{{ .Version }}
 
 archives:
   - formats: [tar.gz]
