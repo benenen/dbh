@@ -82,7 +82,7 @@ func TestOpenObserveDriverOperations(t *testing.T) {
 					EndTime   int64 `json:"end_time"`
 				} `json:"query"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Query.StartTime <= 0 || request.Query.EndTime <= request.Query.StartTime {
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Query.StartTime != 1 || request.Query.EndTime <= request.Query.StartTime {
 				http.Error(w, "invalid time range", http.StatusBadRequest)
 				return
 			}

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -43,5 +44,14 @@ func TestOpenWithDial(t *testing.T) {
 	}
 	if !dialed.Load() {
 		t.Fatal("expected custom dialer to be invoked")
+	}
+}
+
+func TestMissingPoolErrorPrefix(t *testing.T) {
+	for _, key := range []string{"", "custom"} {
+		c := connection{clientKey: key}
+		if _, err := c.ReleasePool(); err == nil || !strings.HasPrefix(err.Error(), "trino ") {
+			t.Fatalf("key %q: %v", key, err)
+		}
 	}
 }

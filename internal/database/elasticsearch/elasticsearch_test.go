@@ -134,3 +134,13 @@ func TestElasticsearchDriver(t *testing.T) {
 		t.Fatalf("expected ES error, got %v", err)
 	}
 }
+
+func TestHTTPErrorPrefix(t *testing.T) {
+	for status := 400; status < 600; status++ {
+		for _, body := range []string{"", "unavailable", `{"error":{"reason":"missing"}}`, `{"error":{"type":"index","reason":"missing"}}`} {
+			if err := formatESError(status, []byte(body)); !strings.HasPrefix(err.Error(), "elasticsearch ") {
+				t.Fatalf("status %d body %q: %v", status, body, err)
+			}
+		}
+	}
+}

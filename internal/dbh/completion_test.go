@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/benenen/dbh/internal/database"
@@ -480,6 +481,34 @@ func TestCompletionErgonomicsAndContext(t *testing.T) {
 	} {
 		if got := suggestShellCommand(tt.in); got != tt.want {
 			t.Errorf("suggestShellCommand(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestOrderByPrefixProperty(t *testing.T) {
+	c := &completer{}
+	for _, expr := range []string{"id", "u.id", "lower(name)", "coalesce(a,b)", `"desc"`, "42"} {
+		for _, prior := range []string{"", "a DESC, ", "a ASC NULLS FIRST, b, "} {
+			for _, pair := range [][]string{{"ASC", "DESC"}, {"FIRST", "LAST"}} {
+				base := "SELECT * FROM users u ORDER BY " + prior + expr + " "
+				if pair[0] == "FIRST" {
+					base += "DESC NULLS "
+				}
+				for _, word := range pair {
+					for i := 0; i < len(word); i++ {
+						prefix := strings.ToLower(word[:i])
+						input := []rune(base + prefix)
+						got, p := c.candidates(input, len(input))
+						want := []string{word}
+						if i == 0 {
+							want = pair
+						}
+						if p != prefix || !reflect.DeepEqual(got, want) {
+							t.Fatalf("%q: got %q %q, want %q %q", string(input), got, p, want, prefix)
+						}
+					}
+				}
+			}
 		}
 	}
 }

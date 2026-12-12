@@ -73,7 +73,7 @@ func TestSQLiteURLWithoutPathExplainsMemoryOption(t *testing.T) {
 		for _, padding := range []string{"", " \n", "\u00a0"} {
 			target := padding + scheme + "://" + padding
 			_, _, matched, err := inferDriver(target)
-			if matched || err == nil || !strings.Contains(err.Error(), ":memory: for in-memory") {
+			if matched || err == nil || !strings.Contains(err.Error(), ":memory: for in-memory") || strings.HasSuffix(err.Error(), ".") {
 				t.Fatalf("empty target %q matched=%v, error=%v", target, matched, err)
 			}
 		}
