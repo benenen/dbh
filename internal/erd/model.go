@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -375,8 +377,15 @@ type Relation struct {
 }
 
 func (r Relation) key() string {
-	a := r.From + "(" + strings.Join(sortedCopy(r.FromColumns), ",") + ")"
-	b := r.To + "(" + strings.Join(sortedCopy(r.ToColumns), ",") + ")"
+	// A composite foreign key is a set of pairs. Reordering both sides
+	// together preserves it, but independently sorting the two sides loses joins.
+	if len(r.FromColumns) > 1 && len(r.FromColumns) == len(r.ToColumns) {
+		forward := pairedKey(r.From, r.To, r.FromColumns, r.ToColumns)
+		reverse := pairedKey(r.To, r.From, r.ToColumns, r.FromColumns)
+		return min(forward, reverse) + "|" + r.Condition
+	}
+	a := r.From + "(" + strings.Join(r.FromColumns, ",") + ")"
+	b := r.To + "(" + strings.Join(r.ToColumns, ",") + ")"
 	if a > b {
 		a, b = b, a
 	}
@@ -386,10 +395,13 @@ func (r Relation) key() string {
 	return a + "|" + b
 }
 
-func sortedCopy(values []string) []string {
-	out := append([]string(nil), values...)
-	sort.Strings(out)
-	return out
+func pairedKey(from, to string, left, right []string) string {
+	pairs := make([]string, len(left))
+	for i, col := range left {
+		pairs[i] = strconv.Quote(col) + "=" + strconv.Quote(right[i])
+	}
+	sort.Strings(pairs)
+	return strconv.Quote(from) + "|" + strconv.Quote(to) + "|" + strings.Join(pairs, ",")
 }
 
 type Model struct {
@@ -1355,35 +1367,11 @@ func makeStep(from, to string, r *Relation) Step {
 
 // Path finds a shortest join path with breadth-first search.
 func (m *Model) Path(from, to string, declaredOnly bool) ([]Step, error) {
-	if from == to {
-		return nil, fmt.Errorf("FROM and TO are the same table")
+	paths, err := m.AllPaths(from, to, declaredOnly, 1)
+	if err != nil {
+		return nil, err
 	}
-	graph := m.adjacency(declaredOnly)
-	previous := map[string]edge{}
-	visited := map[string]bool{from: true}
-	queue := []string{from}
-	for len(queue) > 0 && !visited[to] {
-		current := queue[0]
-		queue = queue[1:]
-		for _, e := range graph[current] {
-			if visited[e.Other] {
-				continue
-			}
-			visited[e.Other] = true
-			previous[e.Other] = edge{Other: current, Relation: e.Relation}
-			queue = append(queue, e.Other)
-		}
-	}
-	if !visited[to] {
-		return nil, fmt.Errorf("no relation path from %s to %s", from, to)
-	}
-	var steps []Step
-	for t := to; t != from; {
-		e := previous[t]
-		steps = append([]Step{makeStep(e.Other, t, e.Relation)}, steps...)
-		t = e.Other
-	}
-	return steps, nil
+	return paths[0], nil
 }
 
 // AllPaths finds up to limit shortest join paths (including parallel foreign
@@ -1406,21 +1394,20 @@ func (m *Model) AllPaths(from, to string, declaredOnly bool, limit int) ([][]Ste
 		queue = queue[1:]
 		d := dist[current]
 		if targetDist >= 0 && d >= targetDist {
-			continue
+			break
 		}
 		for _, e := range graph[current] {
-			nextDist, seen := dist[e.Other]
-			if !seen {
+			if nextDist, seen := dist[e.Other]; !seen {
 				dist[e.Other] = d + 1
-				parents[e.Other] = append(parents[e.Other], edge{Other: current, Relation: e.Relation})
 				if e.Other == to {
 					targetDist = d + 1
 				} else {
 					queue = append(queue, e.Other)
 				}
-			} else if nextDist == d+1 {
-				parents[e.Other] = append(parents[e.Other], edge{Other: current, Relation: e.Relation})
+			} else if nextDist != d+1 || limit == 1 {
+				continue
 			}
+			parents[e.Other] = append(parents[e.Other], edge{Other: current, Relation: e.Relation})
 		}
 	}
 	if targetDist < 0 {
@@ -1428,27 +1415,24 @@ func (m *Model) AllPaths(from, to string, declaredOnly bool, limit int) ([][]Ste
 	}
 
 	var results [][]Step
-	var backtrack func(node string, rev []Step)
-	backtrack = func(node string, rev []Step) {
-		if len(results) >= limit {
-			return
-		}
-		if node == from {
-			path := make([]Step, len(rev))
-			for i := range rev {
-				path[i] = rev[len(rev)-1-i]
-			}
-			results = append(results, path)
+	// Each parent is one level closer to from. Fill the path backwards
+	// and copy only completed paths, since siblings reuse the same buffer.
+	path := make([]Step, targetDist)
+	var backtrack func(string, int)
+	backtrack = func(node string, depth int) {
+		if depth == 0 {
+			results = append(results, slices.Clone(path))
 			return
 		}
 		for _, p := range parents[node] {
-			backtrack(p.Other, append(rev, makeStep(p.Other, node, p.Relation)))
+			path[depth-1] = makeStep(p.Other, node, p.Relation)
+			backtrack(p.Other, depth-1)
 			if len(results) >= limit {
 				return
 			}
 		}
 	}
-	backtrack(to, nil)
+	backtrack(to, targetDist)
 	return results, nil
 }
 

@@ -57,7 +57,7 @@ flowchart TD
      - **来源目录**：`Table.Dirs` 记录定义该表的 `.dbh/` 目录。未传 `--dir` 时，查询命令以 `FindDir(".")` 找到的最近 `.dbh/` 为本项目，`Model.ForeignTable` 对只在其他目录定义的表给出 `is only in another project's models` 警告；跨服务关系照常参与查询。
   2. **Phase 2（`inferred` 关系）**：等全部表加载完成后，再解析所有 `<model>.refs.dbml`。因此，某服务 `.refs.dbml` 中指向另一服务 `.dbh/` 内表的跨目录关联同样能正确解析，并参与 `relations`、`show` 与 `path` 寻路。
   3. **去重与校验**：
-     - 关系以标准化端点与字段集合去重；若某条 `inferred` 关系已在任一 `.dbh/` 的主文件中声明为 `declared`，则发出 `already declared` 警告并保留 `declared`。
+     - 关系按标准化端点、字段配对和条件去重。复合键两端同步换序视为同一关系，仅一端换序则保留不同的配对；若某条 `inferred` 关系已在任一 `.dbh/` 的主文件中声明为 `declared`，则发出 `already declared` 警告并保留 `declared`。
      - `Model.Usable()` 记录全部已加载的 `.refs.dbml` 路径：主文件语法错误或 `.refs.dbml` 含非 `Ref` 声明时直接报错；仅失效的 `inferred` 关系在查询时输出警告并跳过，不阻塞其余结果。
 
 ## 各子命令行为对照
