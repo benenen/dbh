@@ -20,6 +20,7 @@ import (
 type watcherConn struct {
 	dead      atomic.Bool
 	totalRows int
+	closed    bool
 }
 
 func (c *watcherConn) Query(ctx context.Context, _ string, _ ...any) (database.Rows, error) {
@@ -71,6 +72,7 @@ func (r *watcherRows) Err() error          { return nil }
 func (r *watcherRows) NextResultSet() bool { return false }
 func (r *watcherRows) Close() error {
 	r.closeOnce.Do(func() {
+		r.conn.closed = true
 		select {
 		case r.finishCh <- struct{}{}:
 		case <-r.doneCh:
@@ -493,4 +495,51 @@ func TestExecuteWithAutoReconnect(t *testing.T) {
 			t.Fatalf("expected Auto-reconnect failed message, got %q", errOut.String())
 		}
 	})
+}
+
+// A statement that can execute a write must not be replayed by reconnect or F5.
+func TestWrappedDMLReplay(t *testing.T) {
+	syntax := database.Syntax{NestedComments: true}
+	for _, read := range []string{"EXPLAIN ANALYZE SELECT 'DELETE'", "WITH c AS (SELECT 1 /* UPDATE */) SELECT * FROM c"} {
+		if !isSafeAutoRetryQuery(read, syntax) || !isRefreshableQuery(read, syntax) {
+			t.Errorf("read replay blocked: %s", read)
+		}
+	}
+	for _, write := range []string{"DELETE FROM t", "INSERT INTO t VALUES (1)", "UPDATE t SET x=1"} {
+		for _, wrapper := range []string{"%s", "WITH c AS (SELECT 1) %s", "WITH c AS (%s RETURNING *) SELECT * FROM c", "EXPLAIN ANALYZE %s", "EXPLAIN (ANALYZE true) %s"} {
+			q := fmt.Sprintf(wrapper, write)
+			if isSafeAutoRetryQuery(q, syntax) || isRefreshableQuery(q, syntax) {
+				t.Errorf("replay allowed: %s", q)
+			}
+		}
+	}
+}
+
+func TestPagerRowLimitProperty(t *testing.T) {
+	backend, err := registry.Lookup("mysql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range 9 {
+		for limit := range 10 {
+			conn := &watcherConn{totalRows: n}
+			var out bytes.Buffer
+			called := false
+			s := Session{Conn: conn, Driver: "mysql", backend: backend, Timeout: time.Second, MaxRows: limit, Pager: func(req pagerRequest) (bool, error) {
+				called = true
+				truncated := limit > 0 && limit < n
+				want := n
+				if truncated {
+					want = limit
+				}
+				if !conn.closed || conn.dead.Load() || req.truncated != truncated || len(req.rows) != want || req.refresh == nil || req.table != "items" {
+					t.Fatalf("n=%d limit=%d closed=%v dead=%v request=%+v", n, limit, conn.closed, conn.dead.Load(), req)
+				}
+				return true, nil
+			}}
+			if err := s.Execute(context.Background(), "SELECT id FROM items;", "table", &out); err != nil || !called {
+				t.Fatalf("n=%d limit=%d called=%v err=%v", n, limit, called, err)
+			}
+		}
+	}
 }

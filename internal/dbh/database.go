@@ -556,6 +556,8 @@ func isRefreshableQuery(query string, syntax database.Syntax) bool {
 	}
 	if !syntax.JSONCommands && !syntax.LineCommands && !syntax.HTTPCommands && !syntax.SlashComments {
 		switch leadingSQLKeyword(query, syntax) {
+		case "WITH", "EXPLAIN":
+			return isSafeAutoRetryQuery(query, syntax)
 		case "CALL", "EXEC", "EXECUTE", "DO", "BEGIN", "START", "COMMIT", "ROLLBACK", "END", "SET":
 			return false
 		}

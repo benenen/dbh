@@ -22,9 +22,9 @@ func isSafeAutoRetryQuery(query string, syntax database.Syntax) bool {
 	}
 	verb := leadingSQLKeyword(query, syntax)
 	switch verb {
-	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE", "USE":
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "VALUES", "TABLE", "USE":
 		return true
-	case "WITH":
+	case "WITH", "EXPLAIN":
 		for _, tok := range contextTokens(query, syntax) {
 			if tok.quoted {
 				continue
