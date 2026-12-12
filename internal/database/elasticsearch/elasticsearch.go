@@ -394,10 +394,7 @@ func parseResponseRows(body []byte) database.Rows {
 		return database.NewValueRows([]string{"response"}, [][]any{{strings.TrimRight(string(body), "\r\n")}})
 	}
 
-	switch v := parsed.(type) {
-	case []any:
-		return rowsFromJSONArray(v)
-	case map[string]any:
+	if v, ok := parsed.(map[string]any); ok {
 		// Search response: hits.hits
 		if hitsObj, ok := v["hits"].(map[string]any); ok {
 			if hitsArr, ok := hitsObj["hits"].([]any); ok {
@@ -410,14 +407,8 @@ func parseResponseRows(body []byte) database.Rows {
 				return rowsFromESSQL(colsRaw, rowsRaw)
 			}
 		}
-		compact, _ := json.Marshal(v)
-		return database.NewResultRows(
-			[]string{"document"},
-			[]database.Row{{Values: []any{string(compact)}, Object: v}},
-		)
-	default:
-		return database.NewValueRows([]string{"value"}, [][]any{{v}})
 	}
+	return database.NewJSONRows(parsed)
 }
 
 func rowsFromSearchHits(hits []any) database.Rows {
@@ -455,42 +446,6 @@ func rowsFromESSQL(colsRaw, rowsRaw []any) database.Rows {
 			vals[i] = arr[i]
 		}
 		rows = append(rows, database.NewRow(cols, vals))
-	}
-	return database.NewResultRows(cols, rows)
-}
-
-func rowsFromJSONArray(items []any) database.Rows {
-	if len(items) == 0 {
-		return database.NewValueRows(nil, nil)
-	}
-	keySet := map[string]bool{}
-	var objs []map[string]any
-	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
-			rows := make([][]any, len(items))
-			for i, it := range items {
-				rows[i] = []any{it}
-			}
-			return database.NewValueRows([]string{"value"}, rows)
-		}
-		objs = append(objs, m)
-		for k := range m {
-			keySet[k] = true
-		}
-	}
-	cols := make([]string, 0, len(keySet))
-	for k := range keySet {
-		cols = append(cols, k)
-	}
-	sort.Strings(cols)
-	rows := make([]database.Row, len(objs))
-	for i, m := range objs {
-		vals := make([]any, len(cols))
-		for j, col := range cols {
-			vals[j] = m[col]
-		}
-		rows[i] = database.Row{Values: vals, Object: m}
 	}
 	return database.NewResultRows(cols, rows)
 }

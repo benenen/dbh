@@ -268,7 +268,7 @@ func (c *conn) Exec(ctx context.Context, text string, _ ...any) error {
 func (c *conn) Query(ctx context.Context, text string, _ ...any) (database.Rows, error) {
 	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), ";"))
 	if trimmed == "" {
-		return newMemRows([]string{"result"}, nil), nil
+		return database.NewMemoryRows([]string{"result"}, nil), nil
 	}
 
 	upper := strings.ToUpper(trimmed)
@@ -283,7 +283,7 @@ func (c *conn) Query(ctx context.Context, text string, _ ...any) (database.Rows,
 		for _, s := range streams {
 			rows = append(rows, []any{s.Name, s.StreamType, s.Stats.DocNum, s.Stats.StorageSize})
 		}
-		return newMemRows(cols, rows), nil
+		return database.NewMemoryRows(cols, rows), nil
 	case strings.HasPrefix(upper, "SHOW SCHEMA "):
 		table := strings.TrimSpace(trimmed[len("SHOW SCHEMA "):])
 		fields, err := c.streamSchema(ctx, table)
@@ -295,7 +295,7 @@ func (c *conn) Query(ctx context.Context, text string, _ ...any) (database.Rows,
 		for _, f := range fields {
 			rows = append(rows, []any{f.Name, f.Type})
 		}
-		return newMemRows(cols, rows), nil
+		return database.NewMemoryRows(cols, rows), nil
 	case strings.HasPrefix(upper, "INGEST "):
 		rest := strings.TrimSpace(trimmed[len("INGEST "):])
 		parts := strings.SplitN(rest, " ", 2)
@@ -375,9 +375,9 @@ func (c *conn) ingest(ctx context.Context, stream, payload string) (database.Row
 	}
 	if err := json.Unmarshal(raw, &resp); err == nil && len(resp.Status) > 0 {
 		s := resp.Status[0]
-		return newMemRows([]string{"stream", "successful", "failed"}, [][]any{{s.Name, s.Successful, s.Failed}}), nil
+		return database.NewMemoryRows([]string{"stream", "successful", "failed"}, [][]any{{s.Name, s.Successful, s.Failed}}), nil
 	}
-	return newMemRows([]string{"stream", "status"}, [][]any{{stream, "OK"}}), nil
+	return database.NewMemoryRows([]string{"stream", "status"}, [][]any{{stream, "OK"}}), nil
 }
 
 func (c *conn) searchSQL(ctx context.Context, sqlText string) (database.Rows, error) {
@@ -409,7 +409,7 @@ func (c *conn) searchSQL(ctx context.Context, sqlText string) (database.Rows, er
 		return nil, fmt.Errorf("decode openobserve search response: %w", err)
 	}
 	if len(resp.Hits) == 0 {
-		return newMemRows([]string{"result"}, nil), nil
+		return database.NewMemoryRows([]string{"result"}, nil), nil
 	}
 
 	colSet := make(map[string]struct{})
@@ -438,7 +438,7 @@ func (c *conn) searchSQL(ctx context.Context, sqlText string) (database.Rows, er
 		}
 		rows = append(rows, vals)
 	}
-	return newMemRows(cols, rows), nil
+	return database.NewMemoryRows(cols, rows), nil
 }
 
 func (c *conn) do(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
@@ -473,28 +473,3 @@ func (c *conn) do(ctx context.Context, method, path string, body []byte) (int, [
 	}
 	return resp.StatusCode, raw, nil
 }
-
-type memRows struct {
-	cols []string
-	rows [][]any
-	idx  int
-}
-
-func newMemRows(cols []string, rows [][]any) *memRows {
-	return &memRows{cols: cols, rows: rows, idx: -1}
-}
-
-func (r *memRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *memRows) Next() bool {
-	r.idx++
-	return r.idx < len(r.rows)
-}
-func (r *memRows) Row() (database.Row, error) {
-	if r.idx < 0 || r.idx >= len(r.rows) {
-		return database.Row{}, fmt.Errorf("row index out of bounds")
-	}
-	return database.NewRow(r.cols, r.rows[r.idx]), nil
-}
-func (r *memRows) Err() error          { return nil }
-func (r *memRows) NextResultSet() bool { return false }
-func (r *memRows) Close() error        { return nil }

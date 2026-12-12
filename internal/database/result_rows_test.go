@@ -2,8 +2,10 @@ package database
 
 import (
 	"encoding/json"
+	"reflect"
 	"slices"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestBufferedRowsCursorAndObjects(t *testing.T) {
@@ -60,6 +62,92 @@ func TestBufferedRowsCursorAndObjects(t *testing.T) {
 					t.Fatalf("last row after exhaustion = %+v, %v", row, err)
 				}
 			}
+		}
+	}
+}
+
+func FuzzKeyTokenRoundTrip(f *testing.F) {
+	for _, key := range []string{"", "a\rb", `a b\c`, `a"b'`, "界\u2003名"} {
+		f.Add(key)
+	}
+	f.Fuzz(func(t *testing.T, key string) {
+		if !utf8.ValidString(key) {
+			t.Skip()
+		}
+		got, err := SplitTokens("GET " + QuoteToken(key))
+		if err != nil || !slices.Equal(got, []string{"GET", key}) {
+			t.Fatalf("%q: %q, %v", key, got, err)
+		}
+	})
+}
+
+func TestMemoryRowsBounds(t *testing.T) {
+	for n := range 17 {
+		values := make([][]any, n)
+		for i := range values {
+			values[i] = []any{i, i + 1}
+		}
+		r := NewMemoryRows([]string{"x", "x"}, values)
+		if _, err := r.Row(); err == nil {
+			t.Fatal("row before Next")
+		}
+		for i := range values {
+			if !r.Next() {
+				t.Fatal("early EOF")
+			}
+			row, err := r.Row()
+			if err != nil || !slices.Equal(row.Values, values[i]) || !slices.Equal(row.Object.(object).keys, []string{"x", "x_2"}) {
+				t.Fatalf("row %d: %v %v", i, row, err)
+			}
+		}
+		for range 2 {
+			if r.Next() {
+				t.Fatal("past EOF")
+			}
+		}
+		if _, err := r.Row(); err == nil {
+			t.Fatal("row after EOF")
+		}
+	}
+}
+
+func TestJSONRowsSparseObjects(t *testing.T) {
+	for mask := range 64 {
+		items := make([]any, 2)
+		var want []string
+		for i := range items {
+			m := map[string]any{}
+			for j, k := range []string{"a", "b", "c"} {
+				if mask&(1<<(i*3+j)) != 0 {
+					m[k] = i + j
+				}
+				if i == 0 && (mask&(1<<j) != 0 || mask&(1<<(3+j)) != 0) {
+					want = append(want, k)
+				}
+			}
+			items[i] = m
+		}
+		rows := NewJSONRows(items)
+		cols, err := rows.Columns()
+		if err != nil || !slices.Equal(cols, want) {
+			t.Fatalf("mask %d: %q %v", mask, cols, err)
+		}
+		for _, item := range items {
+			if !rows.Next() {
+				t.Fatal("early EOF")
+			}
+			row, err := rows.Row()
+			if err != nil || !reflect.DeepEqual(row.Object, item) || len(row.Values) != len(cols) {
+				t.Fatalf("mask %d: %v %v", mask, row, err)
+			}
+			for j, key := range cols {
+				if row.Values[j] != item.(map[string]any)[key] {
+					t.Fatalf("mask %d: %v", mask, row)
+				}
+			}
+		}
+		if rows.Next() {
+			t.Fatal("extra row")
 		}
 	}
 }

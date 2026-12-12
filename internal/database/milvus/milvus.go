@@ -509,61 +509,10 @@ func parseResponseRows(body []byte) (database.Rows, error) {
 			}
 		}
 		if data, hasData := env["data"]; hasData && data != nil {
-			return rowsFromValue(data), nil
+			return database.NewJSONRows(data), nil
 		}
 	}
-	return rowsFromValue(env), nil
-}
-
-func rowsFromValue(val any) database.Rows {
-	switch v := val.(type) {
-	case []any:
-		return rowsFromJSONArray(v)
-	case map[string]any:
-		compact, _ := json.Marshal(v)
-		return database.NewResultRows(
-			[]string{"document"},
-			[]database.Row{{Values: []any{string(compact)}, Object: v}},
-		)
-	default:
-		return database.NewValueRows([]string{"value"}, [][]any{{v}})
-	}
-}
-
-func rowsFromJSONArray(items []any) database.Rows {
-	if len(items) == 0 {
-		return database.NewValueRows(nil, nil)
-	}
-	keySet := map[string]bool{}
-	var objs []map[string]any
-	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
-			rows := make([][]any, len(items))
-			for i, it := range items {
-				rows[i] = []any{it}
-			}
-			return database.NewValueRows([]string{"value"}, rows)
-		}
-		objs = append(objs, m)
-		for k := range m {
-			keySet[k] = true
-		}
-	}
-	cols := make([]string, 0, len(keySet))
-	for k := range keySet {
-		cols = append(cols, k)
-	}
-	sort.Strings(cols)
-	rows := make([]database.Row, len(objs))
-	for i, m := range objs {
-		vals := make([]any, len(cols))
-		for j, col := range cols {
-			vals[j] = m[col]
-		}
-		rows[i] = database.Row{Values: vals, Object: m}
-	}
-	return database.NewResultRows(cols, rows)
+	return database.NewJSONRows(env), nil
 }
 
 func decodeSortedStringList(data json.RawMessage, kind string) ([]string, error) {

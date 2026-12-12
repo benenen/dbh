@@ -41,3 +41,28 @@ func TestReplyRows(t *testing.T) {
 		t.Fatalf("rows = %q; want %q", got, want)
 	}
 }
+
+func TestReplyRowBounds(t *testing.T) {
+	for n := range 17 {
+		values := make([]any, n)
+		for i := range values {
+			values[i] = int64(i)
+		}
+		r := replyRows(values)
+		if _, err := r.Row(); err == nil {
+			t.Fatal("unexpected row before Next")
+		}
+		for _, v := range values {
+			if !r.Next() {
+				t.Fatal("early EOF")
+			}
+			row, err := r.Row()
+			if err != nil || len(row.Values) != 1 || row.Values[0] != v {
+				t.Fatalf("want %v, got %v %v", v, row, err)
+			}
+		}
+		if r.Next() {
+			t.Fatal("extra row")
+		}
+	}
+}

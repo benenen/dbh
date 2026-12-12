@@ -378,7 +378,7 @@ func (c *connection) describe(ctx context.Context, key string) (database.Rows, e
 		}
 	}
 	columns := []string{"key", "type", "ttl", "encoding", "length"}
-	return &rows{columns: columns, rows: []database.Row{database.NewRow(columns, []any{key, kind, ttl, encoding, length})}}, nil
+	return database.NewValueRows(columns, [][]any{{key, kind, ttl, encoding, length}}), nil
 }
 
 func (c *connection) Exec(ctx context.Context, text string, args ...any) error {
@@ -394,10 +394,12 @@ func (c *connection) Close() error {
 
 // replyRows shows maps as field/value rows, arrays as one row per element and
 // other replies as a single value.
-func replyRows(reply any) *rows {
+func replyRows(reply any) database.Rows {
+	columns := []string{"value"}
+	var rows []database.Row
 	switch reply := reply.(type) {
 	case map[any]any:
-		columns := []string{"field", "value"}
+		columns = []string{"field", "value"}
 		fields := make([]string, 0, len(reply))
 		values := make(map[string]any, len(reply))
 		for field, value := range reply {
@@ -406,32 +408,23 @@ func replyRows(reply any) *rows {
 			values[name] = value
 		}
 		sort.Strings(fields)
-		r := &rows{columns: columns}
-		for _, field := range fields {
-			r.add(field, values[field])
+		rows = make([]database.Row, len(fields))
+		for i, field := range fields {
+			rows[i] = replyRow(columns, field, values[field])
 		}
-		return r
 	case []any:
-		r := &rows{columns: []string{"value"}}
-		for _, value := range reply {
-			r.add(value)
+		rows = make([]database.Row, len(reply))
+		for i, value := range reply {
+			rows[i] = replyRow(columns, value)
 		}
-		return r
 	default:
-		r := &rows{columns: []string{"value"}}
-		r.add(reply)
-		return r
+		rows = []database.Row{replyRow(columns, reply)}
 	}
+	return database.NewResultRows(columns, rows)
 }
 
-type rows struct {
-	columns []string
-	rows    []database.Row
-	next    int
-}
-
-// add keeps nested replies as JSON values and shows them as JSON text in tables and CSV.
-func (r *rows) add(values ...any) {
+// replyRow keeps nested replies as JSON values and shows them as JSON text in tables and CSV.
+func replyRow(columns []string, values ...any) database.Row {
 	objects := make([]any, len(values))
 	texts := make([]any, len(values))
 	for i, value := range values {
@@ -442,9 +435,9 @@ func (r *rows) add(values ...any) {
 			texts[i] = jsonText(objects[i])
 		}
 	}
-	row := database.NewRow(r.columns, objects)
+	row := database.NewRow(columns, objects)
 	row.Values = texts
-	r.rows = append(r.rows, row)
+	return row
 }
 
 // normalize converts RESP3 maps and errors into values that encode as JSON.
@@ -476,16 +469,6 @@ func normalize(value any) any {
 		return fmt.Sprint(value)
 	}
 }
-
-func (r *rows) Columns() ([]string, error) { return r.columns, nil }
-func (r *rows) Next() bool {
-	r.next++
-	return r.next <= len(r.rows)
-}
-func (r *rows) Row() (database.Row, error) { return r.rows[r.next-1], nil }
-func (*rows) Err() error                   { return nil }
-func (*rows) NextResultSet() bool          { return false }
-func (*rows) Close() error                 { return nil }
 
 func (Driver) CurrentDatabase(_ context.Context, conn database.Connection) (string, error) {
 	c, err := redisConnection(conn)

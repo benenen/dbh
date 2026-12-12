@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/benenen/dbh/internal/database"
 	bolt "go.etcd.io/bbolt"
@@ -93,7 +92,7 @@ func (Driver) ColumnDetails(_ context.Context, _ database.Connection, table stri
 	if strings.TrimSpace(table) == "" {
 		return database.Query{Text: "BUCKETS", Heading: "Buckets:"}, nil
 	}
-	return database.Query{Text: "KEYS " + quoteToken(table), Heading: "Keys:"}, nil
+	return database.Query{Text: "KEYS " + database.QuoteToken(table), Heading: "Keys:"}, nil
 }
 
 func (Driver) Indexes(_ context.Context, _ database.Connection, _ string) (database.Query, error) {
@@ -179,12 +178,12 @@ func (c *conn) Exec(ctx context.Context, text string, _ ...any) error {
 }
 
 func (c *conn) Query(_ context.Context, text string, _ ...any) (database.Rows, error) {
-	tokens, err := splitTokens(text)
+	tokens, err := database.SplitTokens(text)
 	if err != nil {
 		return nil, err
 	}
 	if len(tokens) == 0 {
-		return newMemRows([]string{"result"}, nil), nil
+		return database.NewMemoryRows([]string{"result"}, nil), nil
 	}
 
 	cmd := strings.ToUpper(tokens[0])
@@ -243,7 +242,7 @@ func (c *conn) listBuckets() (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"bucket", "keys"}, rows), nil
+	return database.NewMemoryRows([]string{"bucket", "keys"}, rows), nil
 }
 
 func (c *conn) listKeys(bucketName, prefix string) (database.Rows, error) {
@@ -269,7 +268,7 @@ func (c *conn) listKeys(bucketName, prefix string) (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"key", "value"}, rows), nil
+	return database.NewMemoryRows([]string{"key", "value"}, rows), nil
 }
 
 func (c *conn) getKey(bucketName, key string) (database.Rows, error) {
@@ -288,7 +287,7 @@ func (c *conn) getKey(bucketName, key string) (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"key", "value"}, rows), nil
+	return database.NewMemoryRows([]string{"key", "value"}, rows), nil
 }
 
 func (c *conn) putKey(bucketName, key, val string) (database.Rows, error) {
@@ -302,7 +301,7 @@ func (c *conn) putKey(bucketName, key, val string) (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"bucket", "key", "status"}, [][]any{{bucketName, key, "OK"}}), nil
+	return database.NewMemoryRows([]string{"bucket", "key", "status"}, [][]any{{bucketName, key, "OK"}}), nil
 }
 
 func (c *conn) deleteKey(bucketName, key string) (database.Rows, error) {
@@ -316,7 +315,7 @@ func (c *conn) deleteKey(bucketName, key string) (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"bucket", "key", "status"}, [][]any{{bucketName, key, "DELETED"}}), nil
+	return database.NewMemoryRows([]string{"bucket", "key", "status"}, [][]any{{bucketName, key, "DELETED"}}), nil
 }
 
 func (c *conn) createBucket(bucketName string) (database.Rows, error) {
@@ -327,7 +326,7 @@ func (c *conn) createBucket(bucketName string) (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"bucket", "status"}, [][]any{{bucketName, "CREATED"}}), nil
+	return database.NewMemoryRows([]string{"bucket", "status"}, [][]any{{bucketName, "CREATED"}}), nil
 }
 
 func (c *conn) deleteBucket(bucketName string) (database.Rows, error) {
@@ -337,94 +336,12 @@ func (c *conn) deleteBucket(bucketName string) (database.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newMemRows([]string{"bucket", "status"}, [][]any{{bucketName, "DELETED"}}), nil
+	return database.NewMemoryRows([]string{"bucket", "status"}, [][]any{{bucketName, "DELETED"}}), nil
 }
 
 func (c *conn) stats() (database.Rows, error) {
 	st := c.db.Stats()
 	cols := []string{"free_pages", "pending_pages", "open_tx", "tx_count"}
 	row := []any{st.FreePageN, st.PendingPageN, st.OpenTxN, st.TxN}
-	return newMemRows(cols, [][]any{row}), nil
+	return database.NewMemoryRows(cols, [][]any{row}), nil
 }
-
-func splitTokens(input string) ([]string, error) {
-	var tokens []string
-	var cur strings.Builder
-	inToken := false
-	var quote rune
-	escaped := false
-
-	for _, r := range input {
-		if quote != 0 {
-			if escaped {
-				cur.WriteRune(r)
-				escaped = false
-				continue
-			}
-			if r == '\\' {
-				escaped = true
-				continue
-			}
-			if r == quote {
-				quote = 0
-				continue
-			}
-			cur.WriteRune(r)
-			continue
-		}
-		if r == '\'' || r == '"' {
-			quote = r
-			inToken = true
-			continue
-		}
-		if unicode.IsSpace(r) {
-			if inToken {
-				tokens = append(tokens, cur.String())
-				cur.Reset()
-				inToken = false
-			}
-			continue
-		}
-		inToken = true
-		cur.WriteRune(r)
-	}
-	if quote != 0 {
-		return nil, fmt.Errorf("unterminated quoted string")
-	}
-	if inToken {
-		tokens = append(tokens, cur.String())
-	}
-	return tokens, nil
-}
-
-func quoteToken(s string) string {
-	if !strings.ContainsAny(s, " \t\n\"'") {
-		return s
-	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
-}
-
-type memRows struct {
-	cols []string
-	rows [][]any
-	idx  int
-}
-
-func newMemRows(cols []string, rows [][]any) *memRows {
-	return &memRows{cols: cols, rows: rows, idx: -1}
-}
-
-func (r *memRows) Columns() ([]string, error) { return r.cols, nil }
-func (r *memRows) Next() bool {
-	r.idx++
-	return r.idx < len(r.rows)
-}
-func (r *memRows) Row() (database.Row, error) {
-	if r.idx < 0 || r.idx >= len(r.rows) {
-		return database.Row{}, fmt.Errorf("row index out of bounds")
-	}
-	return database.NewRow(r.cols, r.rows[r.idx]), nil
-}
-func (r *memRows) Err() error          { return nil }
-func (r *memRows) NextResultSet() bool { return false }
-func (r *memRows) Close() error        { return nil }
