@@ -311,17 +311,28 @@ func matchFilter(value, pattern string) bool {
 // wildcardMatch matches s against pattern where '*' matches zero or more runes
 // (including '/', '.', and newlines) and '?' matches any single rune.
 func wildcardMatch(s, pattern string) bool {
+	// A trailing literal must match at the end. Strip it once so a star
+	// cannot force a retry of the entire suffix at every position.
+	end := strings.LastIndexAny(pattern, "*?") + 1
+	var ok bool
+	s, ok = strings.CutSuffix(s, pattern[end:])
+	if !ok {
+		return false
+	}
+	pattern = pattern[:end]
+	if pattern == "*" {
+		return true
+	}
 	sr := []rune(s)
 	pr := []rune(pattern)
 	si, pi := 0, 0
 	star, match := -1, 0
 	for si < len(sr) {
-		if pi < len(pr) && (pr[pi] == '?' || pr[pi] == sr[si]) {
-			si++
+		if pi < len(pr) && pr[pi] == '*' {
+			star, match = pi, si
 			pi++
-		} else if pi < len(pr) && pr[pi] == '*' {
-			star = pi
-			match = si
+		} else if pi < len(pr) && (pr[pi] == '?' || pr[pi] == sr[si]) {
+			si++
 			pi++
 		} else if star != -1 {
 			pi = star + 1
