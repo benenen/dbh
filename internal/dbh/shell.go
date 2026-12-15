@@ -620,7 +620,7 @@ Ctrl-C clears input; Ctrl-D exits.
 \refresh            Refresh schema completion (use after DDL)
 \clear              Clear pending query
 \format [table|csv|json|tsv]  Show or change output format
-\pager auto|on|off  Browse wide/tall tables and JSON trees interactively
+\pager auto|on|off  Browse tables interactively (auto prefers pager, falls back if unsupported)
 \truncate [N|off]   Limit cell display width (table defaults to 200)
 \limit [N|off]      Limit rows returned per query (defaults to 1000; 0/off for unlimited)
 \timeout [DUR]      Show or set query timeout (e.g. 30s, 5m)
@@ -739,7 +739,7 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 			return
 		}
 		s.Pager = func(req pagerRequest) (bool, error) {
-			if !shouldUsePager(pagerMode, out, req.columns, req.rows) {
+			if !shouldUsePager(pagerMode, activeOut(), req.columns, req.rows) {
 				return false, nil
 			}
 			if req.refresh != nil {
@@ -756,6 +756,9 @@ func shell(ctx context.Context, s *Session, p Profile, store Store, format strin
 				}
 			}
 			if err := runTablePager(req); err != nil {
+				if errors.Is(err, errPagerUnsupported) {
+					return false, nil
+				}
 				return false, err
 			}
 			return true, nil

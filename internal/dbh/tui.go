@@ -1,11 +1,13 @@
 package dbh
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -50,6 +52,13 @@ type tuiModel interface {
 	Render() string
 }
 
+type tuiExpiryModel interface {
+	NextExpiry(now time.Time) (time.Duration, bool)
+	Expire(now time.Time) bool
+}
+
+var errPagerUnsupported = errors.New("interactive pager not supported by terminal")
+
 // runAltScreenTUI runs a minimal raw-mode alt-screen event loop using
 // golang.org/x/term without sending terminal capability probes (such as OSC 11).
 func runAltScreenTUI(m tuiModel) error {
@@ -57,7 +66,7 @@ func runAltScreenTUI(m tuiModel) error {
 	outFd := int(os.Stdout.Fd())
 	oldState, err := term.MakeRaw(inFd)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errPagerUnsupported, err)
 	}
 	defer func() { _ = term.Restore(inFd, oldState) }()
 
@@ -67,9 +76,7 @@ func runAltScreenTUI(m tuiModel) error {
 	defer func() { _, _ = io.WriteString(os.Stdout, "\x1b[?1007r\x1b[?25h\x1b[?1049l") }()
 
 	var mu sync.Mutex
-	draw := func() {
-		mu.Lock()
-		defer mu.Unlock()
+	drawLocked := func() {
 		w, h, err := term.GetSize(outFd)
 		if err != nil || w <= 0 || h <= 0 {
 			w, h = 80, 24
@@ -78,20 +85,90 @@ func runAltScreenTUI(m tuiModel) error {
 		frame := strings.ReplaceAll(m.Render(), "\n", "\r\n")
 		_, _ = io.WriteString(os.Stdout, "\x1b[H\x1b[2J"+frame)
 	}
+	draw := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		drawLocked()
+	}
 
 	draw()
 	resizeCh, stopResize := notifyResize()
 	defer stopResize()
 	done := make(chan struct{})
-	defer close(done)
+	var wg sync.WaitGroup
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
 	if resizeCh != nil {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			for {
 				select {
 				case <-done:
 					return
 				case <-resizeCh:
 					draw()
+				}
+			}
+		}()
+	}
+
+	var rescheduleExpiry func()
+	if expModel, ok := m.(tuiExpiryModel); ok {
+		rescheduleCh := make(chan struct{}, 1)
+		rescheduleExpiry = func() {
+			select {
+			case rescheduleCh <- struct{}{}:
+			default:
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var timer *time.Timer
+			var timerC <-chan time.Time
+			stopTimer := func() {
+				if timer == nil {
+					return
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer = nil
+				timerC = nil
+			}
+			defer stopTimer()
+			arm := func() {
+				stopTimer()
+				mu.Lock()
+				d, ok := expModel.NextExpiry(time.Now())
+				mu.Unlock()
+				if ok {
+					timer = time.NewTimer(d)
+					timerC = timer.C
+				}
+			}
+			arm()
+			for {
+				select {
+				case <-done:
+					return
+				case <-rescheduleCh:
+					arm()
+				case <-timerC:
+					timer = nil
+					timerC = nil
+					mu.Lock()
+					if expModel.Expire(time.Now()) {
+						drawLocked()
+					}
+					mu.Unlock()
+					arm()
 				}
 			}
 		}()
@@ -120,6 +197,9 @@ func runAltScreenTUI(m tuiModel) error {
 			return nil
 		}
 		draw()
+		if rescheduleExpiry != nil {
+			rescheduleExpiry()
+		}
 	}
 }
 

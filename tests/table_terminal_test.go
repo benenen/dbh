@@ -18,6 +18,7 @@ func TestTerminalTableWrapsAndSeparatesRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	term.exchange("\\format table\r", "demo/main> ")
+	term.exchange("\\pager off\r", "demo/main> ")
 	sql := "SELECT * FROM wrapped ORDER BY id;"
 	output := term.exchange(sql+"\r", "(2 rows)")
 	start := strings.LastIndex(output, "┌")

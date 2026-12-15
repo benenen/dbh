@@ -55,8 +55,18 @@ func tableNaturalWidth(columns []string, rows [][]string) int {
 	return min(total, 4096)
 }
 
+func pagerTerminalSupported(out io.Writer) (width, height int, ok bool) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+		return 0, 0, false
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return 0, 0, false
+	}
+	return terminalSize(out)
+}
+
 func shouldUsePager(mode string, out io.Writer, columns []string, rows [][]string) bool {
-	w, h, ok := terminalSize(out)
+	w, h, ok := pagerTerminalSupported(out)
 	if !ok {
 		return false
 	}
@@ -67,15 +77,11 @@ func shouldUsePagerForSize(mode string, width, height int, columns []string, row
 	if len(columns) == 0 || mode == "off" || width <= 0 || height <= 0 {
 		return false
 	}
-	if mode == "on" || hasJSON(rows) {
+	if mode == "on" {
 		return true
 	}
-	// auto: page when the table exceeds terminal height or width.
-	estimatedLines := len(rows)*2 + 3
-	if estimatedLines > height-4 {
-		return true
-	}
-	return tableNaturalWidth(columns, rows) > width
+	// auto: prefer the interactive table list whenever there are rows to browse.
+	return len(rows) > 0
 }
 
 type pagerMatch struct {
@@ -85,50 +91,98 @@ type pagerMatch struct {
 }
 
 type tablePagerModel struct {
-	lines          []string
-	headerLines    int
-	pinnedColWidth int
-	maxWidth       int
-	table          string
-	rows           int
-	cols           int
-	elapsed        time.Duration
-	hasElapsed     bool
-	truncated      bool
-	width          int
-	height         int
-	yOffset        int
-	xOffset        int
-	searching      bool
-	query          string
-	matches        []pagerMatch
-	matchIdx       int
-	rawCols        []string
-	rawRows        [][]string
-	filteredIdx    []int
-	rowStartLines  []int
-	colOffsets     []int
-	viewer         *jsonViewer
-	folded         map[[2]int]bool
-	jsonTable      bool
-	selected       int
-	detailOpen     bool
-	detailRow      int
-	detailYOffset  int
-	filtering      bool
-	filterQuery    string
-	saving         bool
-	savePath       string
-	sorting        bool
-	sortInput      string
-	sortCol        int
-	sortDir        int
-	detailRawJSON  bool
-	detailField    int
-	helpOpen       bool
-	statusMsg      string
-	copyFn         func(string) error
-	refreshFn      func() (pagerSnapshot, error)
+	lines           []string
+	headerLines     int
+	pinnedColWidth  int
+	maxWidth        int
+	table           string
+	rows            int
+	cols            int
+	elapsed         time.Duration
+	hasElapsed      bool
+	truncated       bool
+	width           int
+	height          int
+	yOffset         int
+	xOffset         int
+	searching       bool
+	query           string
+	matches         []pagerMatch
+	matchIdx        int
+	rawCols         []string
+	rawRows         [][]string
+	filteredIdx     []int
+	rowStartLines   []int
+	colOffsets      []int
+	viewer          *jsonViewer
+	folded          map[[2]int]bool
+	jsonTable       bool
+	selected        int
+	detailOpen      bool
+	detailRow       int
+	detailYOffset   int
+	filtering       bool
+	filterQuery     string
+	saving          bool
+	savePath        string
+	sorting         bool
+	sortInput       string
+	sortCol         int
+	sortDir         int
+	detailRawJSON   bool
+	detailField     int
+	helpOpen        bool
+	statusMsg       string
+	statusExpiresAt time.Time
+	statusTTL       time.Duration
+	nowFn           func() time.Time
+	copyFn          func(string) error
+	refreshFn       func() (pagerSnapshot, error)
+}
+
+const defaultStatusTTL = 2 * time.Second
+
+func (m *tablePagerModel) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *tablePagerModel) setStatus(msg string) {
+	m.statusMsg = msg
+	if msg == "" {
+		m.statusExpiresAt = time.Time{}
+		return
+	}
+	ttl := m.statusTTL
+	if ttl <= 0 {
+		ttl = defaultStatusTTL
+	}
+	m.statusExpiresAt = m.now().Add(ttl)
+}
+
+func (m *tablePagerModel) clearStatus() {
+	m.statusMsg = ""
+	m.statusExpiresAt = time.Time{}
+}
+
+// NextExpiry returns the remaining duration until the active status message
+// should clear, or false when no timed status message is active.
+func (m *tablePagerModel) NextExpiry(now time.Time) (time.Duration, bool) {
+	if m.statusMsg == "" || m.statusExpiresAt.IsZero() {
+		return 0, false
+	}
+	return max(0, m.statusExpiresAt.Sub(now)), true
+}
+
+// Expire clears an active status message once its deadline has elapsed.
+func (m *tablePagerModel) Expire(now time.Time) bool {
+	if m.statusMsg == "" || m.statusExpiresAt.IsZero() || now.Before(m.statusExpiresAt) {
+		return false
+	}
+	m.clearStatus()
+	return true
 }
 
 func newTablePagerModel(content string, rows, cols int) *tablePagerModel {
@@ -350,11 +404,11 @@ func (m *tablePagerModel) cycleSortColumn(col int) {
 	m.rebuildFilteredTable()
 	switch m.sortDir {
 	case 1:
-		m.statusMsg = fmt.Sprintf("Sorted by %s ↑", m.rawCols[m.sortCol])
+		m.setStatus(fmt.Sprintf("Sorted by %s ↑", m.rawCols[m.sortCol]))
 	case -1:
-		m.statusMsg = fmt.Sprintf("Sorted by %s ↓", m.rawCols[m.sortCol])
+		m.setStatus(fmt.Sprintf("Sorted by %s ↓", m.rawCols[m.sortCol]))
 	default:
-		m.statusMsg = "Sort cleared"
+		m.setStatus("Sort cleared")
 	}
 }
 
@@ -461,11 +515,11 @@ func (m *tablePagerModel) copyText(text, label string) {
 	seq := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
 	if m.copyFn != nil {
 		if err := m.copyFn(seq); err != nil {
-			m.statusMsg = "Copy failed: " + err.Error()
+			m.setStatus("Copy failed: " + err.Error())
 			return
 		}
 	}
-	m.statusMsg = label
+	m.setStatus(label)
 }
 
 func (m *tablePagerModel) copyRow(visibleIdx int) {
@@ -578,7 +632,7 @@ func (m *tablePagerModel) pinFirstColumn() {
 
 // Reserve a fixed gutter so the row marker stays visible during horizontal scrolling.
 func (m *tablePagerModel) tableWidth() int {
-	if m.jsonTable && m.width > 2 {
+	if len(m.rowStartLines) > 0 && m.width > 2 {
 		return m.width - 2
 	}
 	return m.width
@@ -666,13 +720,11 @@ func (m *tablePagerModel) scrollToMatch(idx int) {
 		return
 	}
 	match := m.matches[idx]
-	if m.jsonTable {
-		for i, start := range m.rowStartLines {
-			if start > match.line {
-				break
-			}
-			m.selected = i
+	for i, start := range m.rowStartLines {
+		if start > match.line {
+			break
 		}
+		m.selected = i
 	}
 	pinned := m.pinnedLines()
 	bh := m.bodyHeight()
@@ -743,15 +795,16 @@ func (m *tablePagerModel) highlightVisibleLine(visible string, lineIdx, startCol
 
 func (m *tablePagerModel) refreshData() {
 	if m.refreshFn == nil {
-		m.statusMsg = "Refresh unavailable for this query"
+		m.setStatus("Refresh unavailable for this query")
 		return
 	}
 	snap, err := m.refreshFn()
 	if err != nil {
-		m.statusMsg = "Refresh failed: " + err.Error()
+		m.setStatus("Refresh failed: " + err.Error())
 		return
 	}
 	prevY, prevX := m.yOffset, m.xOffset
+	prevSelected := m.selected
 	prevDetailRow, prevDetailY := m.detailRow, m.detailYOffset
 	m.cols = len(snap.columns)
 	m.elapsed = snap.elapsed
@@ -764,7 +817,11 @@ func (m *tablePagerModel) refreshData() {
 	m.yOffset = prevY
 	m.xOffset = prevX
 	m.clamp()
-	m.selected = m.topVisibleRow()
+	if len(m.filteredIdx) > 0 {
+		m.selected = min(max(0, prevSelected), len(m.filteredIdx)-1)
+	} else {
+		m.selected = 0
+	}
 	if m.detailOpen {
 		if len(m.filteredIdx) == 0 {
 			m.detailOpen = false
@@ -779,7 +836,7 @@ func (m *tablePagerModel) refreshData() {
 			m.detailYOffset = min(prevDetailY, maxOff)
 		}
 	}
-	m.statusMsg = fmt.Sprintf("Refreshed (%d rows • %s)", len(snap.rows), snap.elapsed.Round(time.Microsecond))
+	m.setStatus(fmt.Sprintf("Refreshed (%d rows • %s)", len(snap.rows), snap.elapsed.Round(time.Microsecond)))
 }
 
 func (m *tablePagerModel) HandleKey(k tuiKey) bool {
@@ -791,7 +848,7 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		return false
 	}
 	if !m.searching && !m.filtering && !m.saving && !m.sorting {
-		m.statusMsg = ""
+		m.clearStatus()
 	}
 	if m.detailOpen {
 		if m.viewer != nil {
@@ -814,12 +871,12 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 				if m.sortDir != 0 {
 					m.sortDir = 0
 					m.rebuildFilteredTable()
-					m.statusMsg = "Sort cleared"
+					m.setStatus("Sort cleared")
 				} else {
 					m.cycleSortColumn(m.focusedCol())
 				}
 			} else if col, err := m.resolveSortCol(input); err != nil {
-				m.statusMsg = "Sort: " + err.Error()
+				m.setStatus("Sort: " + err.Error())
 			} else {
 				m.cycleSortColumn(col)
 			}
@@ -878,9 +935,9 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 			m.saving = false
 			m.savePath = ""
 			if err := m.saveVisible(path); err != nil {
-				m.statusMsg = "Save failed: " + err.Error()
+				m.setStatus("Save failed: " + err.Error())
 			} else {
-				m.statusMsg = fmt.Sprintf("Saved %d rows to %s", len(m.filteredIdx), path)
+				m.setStatus(fmt.Sprintf("Saved %d rows to %s", len(m.filteredIdx), path))
 			}
 		case keyBackspace:
 			if m.savePath != "" {
@@ -929,17 +986,6 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		}
 		return false
 	}
-	if m.jsonTable {
-		switch k.kind {
-		case keyUp, keyDown:
-			delta := 1
-			if k.kind == keyUp {
-				delta = -1
-			}
-			m.selectJSONRow(m.selected + delta)
-			return false
-		}
-	}
 	switch k.kind {
 	case keyCtrlC:
 		return true
@@ -958,7 +1004,7 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		if m.sortDir != 0 {
 			m.sortDir = 0
 			m.rebuildFilteredTable()
-			m.statusMsg = "Sort cleared"
+			m.setStatus("Sort cleared")
 			return false
 		}
 		return true
@@ -970,8 +1016,16 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 	case keyShiftTab:
 		m.xOffset = m.prevColOffset()
 	case keyUp:
+		if len(m.rowStartLines) > 0 {
+			m.selectRow(m.selected - 1)
+			return false
+		}
 		m.yOffset--
 	case keyDown:
+		if len(m.rowStartLines) > 0 {
+			m.selectRow(m.selected + 1)
+			return false
+		}
 		m.yOffset++
 	case keyLeft:
 		m.xOffset -= 4
@@ -982,9 +1036,16 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 	case keyPgDown:
 		m.yOffset += max(1, m.bodyHeight()-1)
 	case keyHome:
+		if len(m.rowStartLines) > 0 {
+			m.selectRow(0)
+			return false
+		}
 		m.yOffset = 0
 	case keyEnd:
 		m.yOffset = m.maxYOffset()
+		if count := min(len(m.rowStartLines), len(m.filteredIdx)); count > 0 {
+			m.selected = count - 1
+		}
 	case keyF5:
 		m.refreshData()
 		return false
@@ -1039,17 +1100,32 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 			}
 			return false
 		case 'k':
+			if len(m.rowStartLines) > 0 {
+				m.selectRow(m.selected - 1)
+				return false
+			}
 			m.yOffset--
 		case 'j':
+			if len(m.rowStartLines) > 0 {
+				m.selectRow(m.selected + 1)
+				return false
+			}
 			m.yOffset++
 		case 'h':
 			m.xOffset -= 4
 		case 'l':
 			m.xOffset += 4
 		case 'g':
+			if len(m.rowStartLines) > 0 {
+				m.selectRow(0)
+				return false
+			}
 			m.yOffset = 0
 		case 'G':
 			m.yOffset = m.maxYOffset()
+			if count := min(len(m.rowStartLines), len(m.filteredIdx)); count > 0 {
+				m.selected = count - 1
+			}
 		case '0', '^':
 			m.xOffset = 0
 		case '$':
@@ -1063,7 +1139,7 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		}
 	}
 	m.clamp()
-	if k.kind == keyPgUp || k.kind == keyPgDown || k.kind == keyHome || k.kind == keyEnd || strings.ContainsRune("jkgG ", k.r) {
+	if k.kind == keyPgUp || k.kind == keyPgDown || k.r == ' ' {
 		m.selected = m.topVisibleRow()
 	}
 	return false
@@ -1092,14 +1168,13 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 		return true
 	case keyEnter:
 		if !m.jsonTable {
+			m.selectRow(m.detailRow)
 			m.detailOpen = false
 			return false
 		}
 		m.toggleField()
 	case keyEsc:
-		if m.jsonTable {
-			m.selectJSONRow(m.detailRow)
-		}
+		m.selectRow(m.detailRow)
 		m.viewer = nil
 		m.detailOpen = false
 		return false
@@ -1150,6 +1225,7 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 		switch k.r {
 		case 'v':
 			if !m.jsonTable {
+				m.selectRow(m.detailRow)
 				m.detailOpen = false
 				return false
 			}
@@ -1157,6 +1233,9 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 		case ' ':
 			m.toggleField()
 		case 'q', 'Q':
+			if !m.jsonTable {
+				m.selectRow(m.detailRow)
+			}
 			m.detailOpen = false
 			return m.jsonTable
 		case '?':
@@ -1196,9 +1275,9 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 			newMax := max(0, len(newLines)-m.viewHeight())
 			m.detailYOffset = min(m.detailYOffset, newMax)
 			if m.detailRawJSON {
-				m.statusMsg = "Raw JSON"
+				m.setStatus("Raw JSON")
 			} else {
-				m.statusMsg = "Pretty JSON"
+				m.setStatus("Pretty JSON")
 			}
 		case 'y':
 			m.copyRow(m.detailRow)
@@ -1212,7 +1291,7 @@ func (m *tablePagerModel) renderHelp() string {
 	fmt.Fprintf(&b, "\x1b[1;36m%s\x1b[0m\n", sliceColumns("dbh pager shortcuts", 0, m.width))
 	helpLines := []string{
 		"Navigation",
-		"  ↑/↓ or j/k       Scroll rows vertically",
+		"  ↑/↓ or j/k       Select row (scrolls viewport as needed)",
 		"  PgUp/PgDn/Space  Page up / down",
 		"  g / G            Jump to top / bottom",
 		"  ←/→ or h/l       Scroll horizontally",
@@ -1390,7 +1469,7 @@ func (m *tablePagerModel) Render() string {
 		if m.refreshFn != nil {
 			refreshHint = "F5 refresh • "
 		}
-		footer = fmt.Sprintf("%s • col +%d • %s↑↓←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • o/O sort • s save • y copy • ? help • q back", pct, m.xOffset, refreshHint)
+		footer = fmt.Sprintf("%s • col +%d • %s↑↓ row • ←→ scroll • Tab/0/$ cols • Enter detail • / search • & filter • o/O sort • s save • y copy • ? help • q back", pct, m.xOffset, refreshHint)
 	}
 	fmt.Fprintf(&b, "\x1b[2m%s\x1b[0m", sliceColumns(footer, 0, m.width))
 	return b.String()

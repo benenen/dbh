@@ -309,7 +309,7 @@ func summaryCells(dst, row []string) {
 }
 
 func (m *tablePagerModel) activeRow() int {
-	if m.jsonTable {
+	if len(m.rowStartLines) > 0 {
 		return m.selected
 	}
 	return m.topVisibleRow()
@@ -328,13 +328,17 @@ func (m *tablePagerModel) toggleField() {
 	m.ensureDetailFieldVisible(lines, starts)
 }
 
-func (m *tablePagerModel) selectJSONRow(row int) {
+func (m *tablePagerModel) selectRow(row int) {
 	count := min(len(m.rowStartLines), len(m.filteredIdx))
 	if count == 0 {
 		return
 	}
 	m.selected = min(max(0, row), count-1)
 	line := m.rowStartLines[m.selected] - m.pinnedLines()
-	m.yOffset = max(line-m.bodyHeight()+1, min(m.yOffset, line))
+	endLine := line
+	if m.selected == count-1 && len(m.lines) > 0 {
+		endLine = min(len(m.lines)-1-m.pinnedLines(), line+max(1, m.bodyHeight())-1)
+	}
+	m.yOffset = max(endLine-m.bodyHeight()+1, min(m.yOffset, line))
 	m.clamp()
 }

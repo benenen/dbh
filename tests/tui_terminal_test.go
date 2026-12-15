@@ -58,11 +58,12 @@ func TestTerminalLargeResultSetPager(t *testing.T) {
 	contains(t, pagerView, "\x1b[?1007s\x1b[?1007h")
 	excludes(t, pagerView, "\x1b[?1000h")
 	excludes(t, pagerView, "\x1b[?1006h")
-	bottomView := term.exchange("G", "row-40")
+	bottomView := term.exchange("G", "▸ │ 40")
 	contains(t, bottomView, "id")
 	contains(t, bottomView, "note")
-	term.exchange("\x1b[A", "row-40")
-	scrolled := term.exchange("\x1bOA", "row-39")
+	term.exchange("\x1b[A", "▸ │ 39")
+	term.exchange("\x1bOA", "▸ │ 38")
+	scrolled := term.exchange("\x1b[5~", "row-3")
 	excludes(t, scrolled, "row-40")
 	afterQuit := term.exchange("q", "demo/main> ")
 	contains(t, afterQuit, "\x1b[?1007r")
@@ -254,6 +255,10 @@ func TestTerminalPagerF5Refresh(t *testing.T) {
 	contains(t, refreshed, "• items")
 	contains(t, refreshed, "Refreshed (3 rows")
 
+	restored := term.exchange("", "F5 refresh")
+	contains(t, restored, "F5 refresh")
+	excludes(t, restored, "Refreshed (3 rows")
+
 	afterQuit := term.exchange("q", "demo/main> ")
 	contains(t, afterQuit, "(3 rows)")
 
@@ -293,4 +298,60 @@ func TestTerminalJSONPager(t *testing.T) {
 	term.exchange("\x1b", "dbh results (2 rows")
 	term.exchange("q", "demo/main> ")
 	term.exit("\\q\r")
+}
+
+func TestTerminalAutoPagerRowSelectionAndFallback(t *testing.T) {
+	f := newFixture(t)
+	f.sql(`CREATE TABLE dbh_demo(id INTEGER PRIMARY KEY, name TEXT, note TEXT);
+		INSERT INTO dbh_demo VALUES (1, 'hello dbh', '连接正常'), (2, 'second row', NULL);`, "--no-history")
+
+	// 1. Default \pager auto opens interactive list even for 2 narrow plain rows,
+	//    allows ↑↓ row selection with ▸ marker, and opens selected row detail on Enter.
+	term := f.terminal("--no-history")
+	if err := pty.Setsize(term.master, &pty.Winsize{Rows: 24, Cols: 100}); err != nil {
+		t.Fatal(err)
+	}
+	term.exchange("\\format table\r", "demo/main> ")
+	pagerView := term.exchange("SELECT * FROM dbh_demo ORDER BY id;\r", "dbh results (2 rows")
+	contains(t, pagerView, "▸ │ 1")
+	contains(t, pagerView, "hello dbh")
+
+	selected2 := term.exchange("\x1b[B", "▸ │ 2")
+	contains(t, selected2, "▸ │ 2")
+	excludes(t, selected2, "▸ │ 1")
+
+	detail := term.exchange("\r", "Row 2 (2/2)")
+	contains(t, detail, "second row")
+	back := term.exchange("\x1b", "▸ │ 2")
+	contains(t, back, "dbh results (2 rows")
+	term.exchange("q", "demo/main> ")
+
+	// 2. Output redirection (\o FILE) falls back to writing static table without opening pager.
+	outPath := filepath.Join(t.TempDir(), "redirect.txt")
+	term.exchange("\\o "+outPath+"\r", "[>redirect.txt]> ")
+	term.exchange("SELECT * FROM dbh_demo ORDER BY id;\r", "[>redirect.txt]> ")
+	term.exchange("\\o\r", "demo/main> ")
+	rawOut, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, string(rawOut), "hello dbh")
+	contains(t, string(rawOut), "(2 rows)")
+	excludes(t, string(rawOut), "dbh results (2 rows")
+
+	term.exit("\\q\r")
+
+	// 3. TERM=dumb automatically falls back to static table without entering alt-screen.
+	fDumb := newFixture(t)
+	fDumb.sql(`CREATE TABLE dbh_demo(id INTEGER PRIMARY KEY, name TEXT, note TEXT);
+		INSERT INTO dbh_demo VALUES (1, 'hello dbh', 'ok'), (2, 'second row', NULL);`, "--no-history")
+	fDumb.env["TERM"] = "dumb"
+	dumbTerm := fDumb.terminal("--no-history")
+	dumbTerm.exchange("\\format table\r", "demo/main> ")
+	staticOut := dumbTerm.exchange("SELECT * FROM dbh_demo ORDER BY id;\r", "(2 rows)")
+	contains(t, staticOut, "┌")
+	contains(t, staticOut, "hello dbh")
+	excludes(t, staticOut, "\x1b[?1049h")
+	excludes(t, staticOut, "dbh results (2 rows")
+	dumbTerm.exit("\\q\r")
 }

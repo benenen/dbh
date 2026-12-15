@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -166,8 +167,11 @@ func TestShouldUsePagerForSize(t *testing.T) {
 	if !shouldUsePagerForSize("auto", 80, 24, wideCols, wideRows) {
 		t.Fatal("expected auto pager for 2-row wide table")
 	}
-	if shouldUsePagerForSize("auto", 80, 24, narrowCols, narrowRows) {
-		t.Fatal("did not expect auto pager for narrow 2-row table")
+	if !shouldUsePagerForSize("auto", 80, 24, narrowCols, narrowRows) {
+		t.Fatal("expected auto pager for narrow 2-row table")
+	}
+	if shouldUsePagerForSize("auto", 80, 24, narrowCols, nil) {
+		t.Fatal("did not expect auto pager for 0-row table")
 	}
 	tallRows := make([][]string, 15)
 	for i := range tallRows {
@@ -179,8 +183,92 @@ func TestShouldUsePagerForSize(t *testing.T) {
 	if shouldUsePagerForSize("off", 80, 24, wideCols, wideRows) {
 		t.Fatal("did not expect pager when mode is off")
 	}
-	if !shouldUsePagerForSize("on", 80, 24, narrowCols, narrowRows) {
+	if !shouldUsePagerForSize("on", 80, 24, narrowCols, nil) {
 		t.Fatal("expected pager when mode is on")
+	}
+	if shouldUsePagerForSize("auto", 0, 24, narrowCols, narrowRows) || shouldUsePagerForSize("on", 80, 0, narrowCols, narrowRows) {
+		t.Fatal("did not expect pager when terminal dimensions are non-positive")
+	}
+}
+
+func TestShouldUsePagerFallbackForDumbAndNonTTY(t *testing.T) {
+	cols := []string{"id", "name"}
+	rows := [][]string{{"1", "alice"}}
+	var buf bytes.Buffer
+	if shouldUsePager("auto", &buf, cols, rows) {
+		t.Fatal("did not expect pager for non-TTY writer")
+	}
+	if shouldUsePager("on", &buf, cols, rows) {
+		t.Fatal("did not expect forced pager for non-TTY writer")
+	}
+	t.Setenv("TERM", "dumb")
+	if _, _, ok := pagerTerminalSupported(os.Stdout); ok {
+		t.Fatal("expected pagerTerminalSupported to return false when TERM=dumb")
+	}
+}
+
+func TestTablePagerPlainRowSelection(t *testing.T) {
+	cols := []string{"id", "name", "note"}
+	rows := [][]string{
+		{"1", "hello dbh", "ok"},
+		{"2", "second row", "NULL"},
+	}
+	numberedCols, numberedRows := prependRowNumbers(cols, rows)
+	var buf bytes.Buffer
+	if err := renderTable(&buf, numberedCols, numberedRows, max(tableNaturalWidth(numberedCols, numberedRows), 80)); err != nil {
+		t.Fatal(err)
+	}
+	m := newTablePagerModel(buf.String(), len(rows), len(cols))
+	m.pinFirstColumn()
+	m.setSourceData(cols, rows)
+	var copied string
+	m.copyFn = func(seq string) error {
+		copied = seq
+		return nil
+	}
+	m.Resize(100, 16)
+
+	initial := m.Render()
+	if !strings.Contains(initial, "▸ │ 1") {
+		t.Fatalf("expected row 1 marker initially:\n%s", initial)
+	}
+
+	m.HandleKey(tuiKey{kind: keyDown})
+	afterDown := m.Render()
+	if !strings.Contains(afterDown, "▸ │ 2") || strings.Contains(afterDown, "▸ │ 1") {
+		t.Fatalf("expected row 2 marker after Down:\n%s", afterDown)
+	}
+
+	m.HandleKey(tuiKey{kind: keyEnter})
+	if !m.detailOpen {
+		t.Fatal("expected Enter to open detail view for selected row")
+	}
+	detail := m.Render()
+	if !strings.Contains(detail, "Row 2 (2/2)") || !strings.Contains(detail, "second row") {
+		t.Fatalf("expected Row 2 detail view:\n%s", detail)
+	}
+
+	m.HandleKey(tuiKey{kind: keyEsc})
+	if m.detailOpen || m.selected != 1 {
+		t.Fatalf("expected Esc to return to list keeping row 2 selected, got detailOpen=%v selected=%d", m.detailOpen, m.selected)
+	}
+
+	m.HandleKey(tuiKey{kind: keyRune, r: 'y'})
+	if !strings.HasPrefix(copied, "\x1b]52;c;") || !strings.Contains(m.statusMsg, "Copied row 2") {
+		t.Fatalf("expected y to copy selected row 2, got copied=%q status=%q", copied, m.statusMsg)
+	}
+
+	m.HandleKey(tuiKey{kind: keyRune, r: 'k'})
+	if m.selected != 0 {
+		t.Fatalf("expected k to move selection back to row 1, got %d", m.selected)
+	}
+	m.HandleKey(tuiKey{kind: keyRune, r: 'G'})
+	if m.selected != 1 {
+		t.Fatalf("expected G to select last row, got %d", m.selected)
+	}
+	m.HandleKey(tuiKey{kind: keyRune, r: 'g'})
+	if m.selected != 0 {
+		t.Fatalf("expected g to select first row, got %d", m.selected)
 	}
 }
 
@@ -871,5 +959,85 @@ func TestTablePagerDetailJSONFieldCopyHelpAndSort(t *testing.T) {
 	m.HandleKey(tuiKey{kind: keyRune, r: 'c'})
 	if !strings.HasPrefix(copied, "\x1b]52;c;") || !strings.Contains(m.statusMsg, "Copied payload") {
 		t.Fatalf("expected single-field copy for payload, got copied=%q status=%q", copied, m.statusMsg)
+	}
+}
+
+func TestTablePagerStatusAutoClears(t *testing.T) {
+	cols := []string{"id", "name"}
+	rows := [][]string{{"1", "alpha"}, {"2", "beta"}}
+	numberedCols, numberedRows := prependRowNumbers(cols, rows)
+	var buf bytes.Buffer
+	if err := renderTable(&buf, numberedCols, numberedRows, tableNaturalWidth(numberedCols, numberedRows)); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 15, 22, 0, 0, 0, time.UTC)
+	now := t0
+	ttl := 2 * time.Second
+
+	m := newTablePagerModel(buf.String(), len(rows), len(cols))
+	m.pinFirstColumn()
+	m.setSourceData(cols, rows)
+	m.Resize(120, 12)
+	m.statusTTL = ttl
+	m.nowFn = func() time.Time { return now }
+	m.refreshFn = func() (pagerSnapshot, error) {
+		return pagerSnapshot{
+			columns: cols,
+			rows:    rows,
+			elapsed: 400 * time.Microsecond,
+		}, nil
+	}
+
+	m.HandleKey(tuiKey{kind: keyF5})
+	if !strings.Contains(m.statusMsg, "Refreshed") {
+		t.Fatalf("expected Refreshed status after F5, got %q", m.statusMsg)
+	}
+	if view := m.Render(); !strings.Contains(view, "Refreshed") {
+		t.Fatalf("expected Refreshed in rendered view:\n%s", view)
+	}
+
+	d, ok := m.NextExpiry(now)
+	if !ok || d != ttl {
+		t.Fatalf("NextExpiry(t0) = (%v, %v), want (%v, true)", d, ok, ttl)
+	}
+
+	now = t0.Add(ttl / 2)
+	if m.Expire(now) {
+		t.Fatal("status message expired before TTL")
+	}
+
+	// A second F5 extends the deadline from the new timestamp.
+	m.HandleKey(tuiKey{kind: keyF5})
+	if m.Expire(t0.Add(ttl)) {
+		t.Fatal("status message did not extend deadline on second refresh")
+	}
+
+	now = t0.Add(ttl/2 + ttl)
+	if !m.Expire(now) {
+		t.Fatal("expected Expire to clear status message at deadline")
+	}
+	if m.statusMsg != "" {
+		t.Fatalf("expected empty statusMsg after Expire, got %q", m.statusMsg)
+	}
+	if _, ok := m.NextExpiry(now); ok {
+		t.Fatal("expected NextExpiry to return false after Expire")
+	}
+	view := m.Render()
+	if !strings.Contains(view, "F5 refresh") || !strings.Contains(view, "↑↓ row") {
+		t.Fatalf("expected shortcut bar restored after Expire:\n%s", view)
+	}
+
+	// Pressing another key while statusMsg is active clears it immediately.
+	m.HandleKey(tuiKey{kind: keyF5})
+	if m.statusMsg == "" {
+		t.Fatal("expected active statusMsg after F5")
+	}
+	m.HandleKey(tuiKey{kind: keyDown})
+	if m.statusMsg != "" {
+		t.Fatalf("expected keypress to clear statusMsg, got %q", m.statusMsg)
+	}
+	if _, ok := m.NextExpiry(now); ok {
+		t.Fatal("expected NextExpiry to return false after keypress cleared statusMsg")
 	}
 }
