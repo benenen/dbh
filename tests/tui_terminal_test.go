@@ -259,3 +259,38 @@ func TestTerminalPagerF5Refresh(t *testing.T) {
 
 	term.exit("\\q\r")
 }
+
+func TestTerminalJSONPager(t *testing.T) {
+	f := newFixture(t)
+	term := f.terminal("--no-history")
+	if err := pty.Setsize(term.master, &pty.Winsize{Rows: 24, Cols: 100}); err != nil {
+		t.Fatal(err)
+	}
+	term.exchange("\\format table\r", "demo/main> ")
+	view := term.exchange(`SELECT '{"long":"`+strings.Repeat("z", 220)+`","data":[1,2]}' AS value;`+"\r", "dbh results (1 rows")
+	contains(t, view, "{ 2 fields }")
+	term.exchange("\r", "▸ value")
+	view = term.exchange("v", "JSON • Row 1/1")
+	contains(t, view, `"data": [`)
+	term.exchange("C", "{ 2 fields }")
+	term.exchange("E", `"data": [`)
+	term.exchange("\x1b", "▸ value")
+	term.exchange("\x1b", "dbh results (1 rows")
+	term.exchange("q", "demo/main> ")
+	term.exchange(`SELECT 1 AS id, '[1,2]' AS payload;`+"\r", "dbh results (1 rows")
+	term.exchange("q", "demo/main> ")
+	view = term.exchange(`SELECT 1 AS id, '{"k":2}' AS payload, printf('%120d', 1) AS wide UNION ALL SELECT 2, '{"k":3}', 'two';`+"\r", "dbh results (2 rows")
+	contains(t, view, "▸ │ 1")
+	excludes(t, view, "\x1b[7m")
+	view = term.exchange("\x1b[B", "▸ │ 2")
+	excludes(t, view, "▸ │ 1")
+	term.exchange("\x1b[C", "▸ │ 2")
+	term.exchange("\r", `"k": 3`)
+	term.exchange("\t", "▸ payload")
+	term.exchange(" ", "▶ { 1 field }")
+	term.exchange("v", "JSON • Row 2/2")
+	term.exchange("\x1b", "▶ { 1 field }")
+	term.exchange("\x1b", "dbh results (2 rows")
+	term.exchange("q", "demo/main> ")
+	term.exit("\\q\r")
+}

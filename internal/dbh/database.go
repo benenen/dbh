@@ -381,6 +381,7 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 			batchSize = 500
 		}
 		maxCell := s.effectiveMaxCellWidth(format)
+		var pagerRows [][]string
 		for rows.Next() {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -412,9 +413,13 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 			case "table":
 				tableRows = append(tableRows, fields)
 				canPage := s.Pager != nil && !s.Expanded && !streamed
+				if canPage {
+					pagerRows = append(pagerRows, pagerFields(fields, row.Values, maxCell))
+				}
 				if (!canPage && len(tableRows) >= batchSize) || (canPage && len(tableRows) > maxPagerRows) {
 					if canPage {
 						streamed = true
+						pagerRows = nil
 						if s.Notice != nil {
 							_, _ = fmt.Fprintf(s.Notice, "Result exceeds pager buffer (%d rows); streaming output directly.\n", maxPagerRows)
 						}
@@ -494,7 +499,7 @@ func (s *Session) executeArgs(ctx context.Context, query, format string, out io.
 					paged, pagerErr = s.Pager(pagerRequest{
 						table:     queryTableName(query, s.syntax()),
 						columns:   cols,
-						rows:      tableRows,
+						rows:      pagerRows,
 						elapsed:   elapsed,
 						truncated: truncated,
 						refresh:   refreshFn,
@@ -620,7 +625,7 @@ func (s *Session) querySnapshot(ctx context.Context, query string, args ...any) 
 			text, _ := formatCellValue(v, maxCell)
 			fields[i] = text
 		}
-		tableRows = append(tableRows, fields)
+		tableRows = append(tableRows, pagerFields(fields, row.Values, maxCell))
 	}
 	if err := rows.Err(); err != nil {
 		return pagerSnapshot{}, err
@@ -700,4 +705,26 @@ func (s *Session) Columns(ctx context.Context, table string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	return s.backend.Columns(ctx, s.Conn, table)
+}
+
+// Keep complete JSON only for the pager. Streaming and non-TTY output retain their width limits.
+func pagerFields(fields []string, values []any, maxCell int) []string {
+	if maxCell <= 0 {
+		return fields
+	}
+	var full []string
+	for i, v := range values {
+		raw, ok := v.(string)
+		if !ok || raw == fields[i] || !jsonContainer(raw) {
+			continue
+		}
+		if full == nil {
+			full = append([]string(nil), fields...)
+		}
+		full[i] = raw
+	}
+	if full != nil {
+		return full
+	}
+	return fields
 }

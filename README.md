@@ -52,7 +52,7 @@ dbh connect local
 - [各数据库说明](docs/drivers.md)：MongoDB、Redis、ClickHouse 的命令与差异
 - [结构查询与连接诊断](docs/schema.md)：`tables`、`describe`、`indexes`、`databases`、`check`
 - [关系模型](docs/erd.md)：`erd` 生成 DBML 模型，查询表关系、JOIN 路径并预览
-- [交互终端](docs/shell.md)：实时补全、多行编辑、`\` 命令与历史
+- [交互终端](docs/shell.md)：实时补全、多行编辑、[JSON 树与字段折叠](docs/shell.md#json-浏览器)、`\` 命令与历史
 - [配置与历史](docs/configuration.md)：配置目录、文件权限
 - [开发与验证](docs/development.md)：构建、测试与集成测试环境变量
 - [GitHub Actions 与发布](docs/release.md)：CI 与版本发布流程

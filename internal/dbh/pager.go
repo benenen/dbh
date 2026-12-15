@@ -67,7 +67,7 @@ func shouldUsePagerForSize(mode string, width, height int, columns []string, row
 	if len(columns) == 0 || mode == "off" || width <= 0 || height <= 0 {
 		return false
 	}
-	if mode == "on" {
+	if mode == "on" || hasJSON(rows) {
 		return true
 	}
 	// auto: page when the table exceeds terminal height or width.
@@ -108,6 +108,10 @@ type tablePagerModel struct {
 	filteredIdx    []int
 	rowStartLines  []int
 	colOffsets     []int
+	viewer         *jsonViewer
+	folded         map[[2]int]bool
+	jsonTable      bool
+	selected       int
 	detailOpen     bool
 	detailRow      int
 	detailYOffset  int
@@ -156,6 +160,10 @@ func newTablePagerModel(content string, rows, cols int) *tablePagerModel {
 func (m *tablePagerModel) setSourceData(cols []string, rows [][]string) {
 	m.rawCols = cols
 	m.rawRows = rows
+	m.jsonTable = hasJSON(rows)
+	m.folded = make(map[[2]int]bool)
+	m.viewer = nil
+	m.selected = 0
 	m.filteredIdx = make([]int, len(rows))
 	for i := range rows {
 		m.filteredIdx[i] = i
@@ -377,7 +385,7 @@ func (m *tablePagerModel) rebuildFilteredTable() {
 	for i, origIdx := range m.filteredIdx {
 		r := make([]string, len(m.rawRows[origIdx])+1)
 		r[0] = strconv.Itoa(origIdx + 1)
-		copy(r[1:], m.rawRows[origIdx])
+		summaryCells(r[1:], m.rawRows[origIdx])
 		numberedRows[i] = r
 	}
 	var buf bytes.Buffer
@@ -393,6 +401,7 @@ func (m *tablePagerModel) rebuildFilteredTable() {
 			m.headerLines = i + 1
 		}
 	}
+	m.selected = 0
 	m.rows = len(m.filteredIdx)
 	m.pinFirstColumn()
 	m.computeOffsets()
@@ -511,8 +520,10 @@ func (m *tablePagerModel) detailLayout() ([]string, []int) {
 			val = row[i]
 		}
 		if !m.detailRawJSON {
-			if formatted, ok := prettyJSONCell(val); ok {
-				val = formatted
+			if m.folded[[2]int{m.filteredIdx[m.detailRow], i}] {
+				val = "▶ " + parseJSONTree(val).summary()
+			} else if formatted, ok := prettyJSONCell(val); ok {
+				val = "▼ " + formatted
 			}
 		}
 		wrapped := wrapCell(val, valW)
@@ -565,8 +576,16 @@ func (m *tablePagerModel) pinFirstColumn() {
 	}
 }
 
+// Reserve a fixed gutter so the row marker stays visible during horizontal scrolling.
+func (m *tablePagerModel) tableWidth() int {
+	if m.jsonTable && m.width > 2 {
+		return m.width - 2
+	}
+	return m.width
+}
+
 func (m *tablePagerModel) pinnedCols() int {
-	if m.pinnedColWidth > 0 && m.width > m.pinnedColWidth+4 {
+	if m.pinnedColWidth > 0 && m.tableWidth() > m.pinnedColWidth+4 {
 		return m.pinnedColWidth
 	}
 	return 0
@@ -581,7 +600,7 @@ func (m *tablePagerModel) maxYOffset() int {
 }
 
 func (m *tablePagerModel) maxXOffset() int {
-	return max(0, m.maxWidth-m.width)
+	return max(0, m.maxWidth-m.tableWidth())
 }
 
 func (m *tablePagerModel) clamp() {
@@ -647,6 +666,14 @@ func (m *tablePagerModel) scrollToMatch(idx int) {
 		return
 	}
 	match := m.matches[idx]
+	if m.jsonTable {
+		for i, start := range m.rowStartLines {
+			if start > match.line {
+				break
+			}
+			m.selected = i
+		}
+	}
 	pinned := m.pinnedLines()
 	bh := m.bodyHeight()
 	if match.line >= pinned {
@@ -656,7 +683,7 @@ func (m *tablePagerModel) scrollToMatch(idx int) {
 		}
 	}
 	pinW := m.pinnedCols()
-	scrollW := m.width - pinW
+	scrollW := m.tableWidth() - pinW
 	if match.colStart >= pinW && (match.colStart < pinW+m.xOffset || match.colEnd > pinW+m.xOffset+scrollW) {
 		m.xOffset = (match.colStart - pinW) - scrollW/4
 	}
@@ -730,11 +757,14 @@ func (m *tablePagerModel) refreshData() {
 	m.elapsed = snap.elapsed
 	m.hasElapsed = true
 	m.truncated = snap.truncated
+	wasTree := m.viewer != nil
 	m.setSourceData(snap.columns, snap.rows)
+	m.detailField = min(m.detailField, max(0, len(snap.columns)-1))
 	m.rebuildFilteredTable()
 	m.yOffset = prevY
 	m.xOffset = prevX
 	m.clamp()
+	m.selected = m.topVisibleRow()
 	if m.detailOpen {
 		if len(m.filteredIdx) == 0 {
 			m.detailOpen = false
@@ -742,6 +772,9 @@ func (m *tablePagerModel) refreshData() {
 			m.detailYOffset = 0
 		} else {
 			m.detailRow = min(prevDetailRow, len(m.filteredIdx)-1)
+			if wasTree {
+				m.openJSON()
+			}
 			maxOff := max(0, len(m.detailLines())-m.viewHeight())
 			m.detailYOffset = min(prevDetailY, maxOff)
 		}
@@ -761,6 +794,9 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		m.statusMsg = ""
 	}
 	if m.detailOpen {
+		if m.viewer != nil {
+			return m.handleJSONKey(k)
+		}
 		return m.handleDetailKey(k)
 	}
 	if m.sorting {
@@ -893,6 +929,17 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		}
 		return false
 	}
+	if m.jsonTable {
+		switch k.kind {
+		case keyUp, keyDown:
+			delta := 1
+			if k.kind == keyUp {
+				delta = -1
+			}
+			m.selectJSONRow(m.selected + delta)
+			return false
+		}
+	}
 	switch k.kind {
 	case keyCtrlC:
 		return true
@@ -916,12 +963,7 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		}
 		return true
 	case keyEnter:
-		if len(m.filteredIdx) > 0 && len(m.rawCols) > 0 {
-			m.detailRow = m.topVisibleRow()
-			m.detailField = 0
-			m.detailYOffset = 0
-			m.detailOpen = true
-		}
+		m.openDetail(m.activeRow())
 		return false
 	case keyTab:
 		m.xOffset = m.nextColOffset()
@@ -951,12 +993,7 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		case 'q', 'Q':
 			return true
 		case 'v':
-			if len(m.filteredIdx) > 0 && len(m.rawCols) > 0 {
-				m.detailRow = m.topVisibleRow()
-				m.detailField = 0
-				m.detailYOffset = 0
-				m.detailOpen = true
-			}
+			m.openDetail(m.activeRow())
 			return false
 		case '?':
 			m.helpOpen = true
@@ -977,7 +1014,7 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 			m.saving = true
 			return false
 		case 'y':
-			m.copyRow(m.topVisibleRow())
+			m.copyRow(m.activeRow())
 			return false
 		case 'w':
 			m.xOffset = m.nextColOffset()
@@ -1018,14 +1055,17 @@ func (m *tablePagerModel) HandleKey(k tuiKey) bool {
 		case '$':
 			m.xOffset = m.maxXOffset()
 		case 'H':
-			m.xOffset -= max(4, (m.width-m.pinnedCols())/2)
+			m.xOffset -= max(4, (m.tableWidth()-m.pinnedCols())/2)
 		case 'L':
-			m.xOffset += max(4, (m.width-m.pinnedCols())/2)
+			m.xOffset += max(4, (m.tableWidth()-m.pinnedCols())/2)
 		case ' ':
 			m.yOffset += max(1, m.bodyHeight()-1)
 		}
 	}
 	m.clamp()
+	if k.kind == keyPgUp || k.kind == keyPgDown || k.kind == keyHome || k.kind == keyEnd || strings.ContainsRune("jkgG ", k.r) {
+		m.selected = m.topVisibleRow()
+	}
 	return false
 }
 
@@ -1050,12 +1090,32 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 	switch k.kind {
 	case keyCtrlC:
 		return true
-	case keyEsc, keyEnter:
+	case keyEnter:
+		if !m.jsonTable {
+			m.detailOpen = false
+			return false
+		}
+		m.toggleField()
+	case keyEsc:
+		if m.jsonTable {
+			m.selectJSONRow(m.detailRow)
+		}
+		m.viewer = nil
 		m.detailOpen = false
 		return false
 	case keyUp:
+		if m.jsonTable && m.detailField > 0 {
+			m.detailField--
+			m.ensureDetailFieldVisible(lines, fieldStarts)
+			return false
+		}
 		m.detailYOffset = max(0, m.detailYOffset-1)
 	case keyDown:
+		if m.jsonTable && m.detailField+1 < len(fieldStarts) {
+			m.detailField++
+			m.ensureDetailFieldVisible(lines, fieldStarts)
+			return false
+		}
 		m.detailYOffset = min(maxOff, m.detailYOffset+1)
 	case keyPgUp:
 		m.detailYOffset = max(0, m.detailYOffset-max(1, m.viewHeight()-1))
@@ -1088,9 +1148,17 @@ func (m *tablePagerModel) handleDetailKey(k tuiKey) bool {
 		return false
 	case keyRune:
 		switch k.r {
-		case 'q', 'Q', 'v':
+		case 'v':
+			if !m.jsonTable {
+				m.detailOpen = false
+				return false
+			}
+			m.openJSON()
+		case ' ':
+			m.toggleField()
+		case 'q', 'Q':
 			m.detailOpen = false
-			return false
+			return m.jsonTable
 		case '?':
 			m.helpOpen = true
 			return false
@@ -1163,7 +1231,11 @@ func (m *tablePagerModel) renderHelp() string {
 		"  Enter or v       Open row detail view",
 		"  Tab / [ / ]      Select field in detail view",
 		"  c / y            Copy selected field / copy full row (OSC 52)",
-		"  p                Toggle pretty-print JSON in detail view",
+		"  Enter / Space    Fold selected JSON field or tree node",
+		"  v                Open selected JSON field in tree view",
+		"  ↑↓ / ←→          Move / collapse or expand in tree view",
+		"  E / C / c        Expand all / collapse all / copy node",
+		"  p                Toggle raw JSON",
 		"  s                Export visible rows (.csv / .tsv / .json)",
 		"  F5               Refresh query results (when available)",
 		"  ? / q            Toggle help / quit pager",
@@ -1206,6 +1278,9 @@ func (m *tablePagerModel) renderDetail() string {
 		b.WriteByte('\n')
 	}
 	footer := "↑↓/jk scroll • ←→/hl row • Tab field • c copy • y row • p json • ? help • Esc back"
+	if m.jsonTable {
+		footer = "↑↓ field • Enter fold • v tree • ←→ row • jk scroll • p raw • Esc back"
+	}
 	if m.refreshFn != nil {
 		footer = "F5 refresh • " + footer
 	}
@@ -1221,6 +1296,9 @@ func (m *tablePagerModel) Render() string {
 		return m.renderHelp()
 	}
 	if m.detailOpen {
+		if m.viewer != nil {
+			return m.renderJSON()
+		}
 		return m.renderDetail()
 	}
 	var b strings.Builder
@@ -1304,6 +1382,9 @@ func (m *tablePagerModel) Render() string {
 			status = fmt.Sprintf("(%d/%d)", m.matchIdx+1, len(m.matches))
 		}
 		footer = fmt.Sprintf("%s • col +%d • /%s %s • n/N next/prev • Esc clear • q back", pct, m.xOffset, m.query, status)
+		if m.jsonTable {
+			footer = "↑↓ row • Enter detail • ←→ scroll • & filter • ? help • q back"
+		}
 	} else {
 		refreshHint := ""
 		if m.refreshFn != nil {
@@ -1316,12 +1397,20 @@ func (m *tablePagerModel) Render() string {
 }
 
 func (m *tablePagerModel) renderLine(lineIdx int) string {
+	width := m.tableWidth()
+	marker := ""
+	if width < m.width {
+		marker = "  "
+		if m.selected < len(m.rowStartLines) && lineIdx == m.rowStartLines[m.selected] {
+			marker = "▸ "
+		}
+	}
 	if pinW := m.pinnedCols(); pinW > 0 {
 		left := m.highlightVisibleLine(sliceColumns(m.lines[lineIdx], 0, pinW), lineIdx, 0)
-		right := m.highlightVisibleLine(sliceColumns(m.lines[lineIdx], pinW+m.xOffset, m.width-pinW), lineIdx, pinW+m.xOffset)
-		return left + right
+		right := m.highlightVisibleLine(sliceColumns(m.lines[lineIdx], pinW+m.xOffset, width-pinW), lineIdx, pinW+m.xOffset)
+		return marker + left + right
 	}
-	return m.highlightVisibleLine(sliceColumns(m.lines[lineIdx], m.xOffset, m.width), lineIdx, m.xOffset)
+	return marker + m.highlightVisibleLine(sliceColumns(m.lines[lineIdx], m.xOffset, width), lineIdx, m.xOffset)
 }
 
 func prependRowNumbers(columns []string, rows [][]string) ([]string, [][]string) {
@@ -1333,7 +1422,7 @@ func prependRowNumbers(columns []string, rows [][]string) ([]string, [][]string)
 	for i, row := range rows {
 		r := make([]string, len(row)+1)
 		r[0] = strconv.Itoa(i + 1)
-		copy(r[1:], row)
+		summaryCells(r[1:], row)
 		numberedRows[i] = r
 	}
 	return numberedCols, numberedRows
