@@ -17,6 +17,7 @@ func TestTerminalDriversInteractive(t *testing.T) {
 		cleanup      []string
 		query        string
 		want         string
+		pagerWant    string
 		detailWant   string
 		databases    string
 		tables       string
@@ -93,11 +94,12 @@ func TestTerminalDriversInteractive(t *testing.T) {
 			explainQuery: "SELECT 1",
 		},
 		{
-			driver:   "elasticsearch",
-			envVar:   "DBH_TEST_ELASTICSEARCH_DSN",
-			query:    "GET /",
-			want:     "docker-cluster",
-			helpWant: "Elasticsearch accepts",
+			driver:    "elasticsearch",
+			envVar:    "DBH_TEST_ELASTICSEARCH_DSN",
+			query:     "GET /",
+			want:      "docker-cluster",
+			pagerWant: "fields }",
+			helpWant:  "Elasticsearch accepts",
 		},
 		{
 			driver:    "oracle",
@@ -242,7 +244,11 @@ func TestTerminalDriversInteractive(t *testing.T) {
 
 			pagerView := term.exchange(tc.query+"\r", "dbh results (")
 			contains(t, pagerView, "No")
-			contains(t, pagerView, tc.want)
+			pagerWant := tc.want
+			if tc.pagerWant != "" {
+				pagerWant = tc.pagerWant
+			}
+			contains(t, pagerView, pagerWant)
 
 			detailWant := tc.want
 			if tc.detailWant != "" {
