@@ -1,6 +1,6 @@
 ---
 name: dbh-cli
-description: Agent 直接调用 dbh CLI 查询和操作数据库，管理连接、执行 SQL、MongoDB JSON 或 Redis 命令、导出结果；使用 dbh 读写数据或查看结构时触发。
+description: 需要管理数据库连接、查看实际表结构和索引、执行 SQL 或其他数据库命令、读写或导入导出数据、查看执行计划时，直接运行 dbh CLI 并核对结果。支持 MongoDB、Redis、Elasticsearch、OpenObserve 等。
 ---
 
 # 使用 dbh CLI

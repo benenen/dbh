@@ -47,8 +47,8 @@
 ## 项目技能索引
 
 <!-- SKILLS:START -->
-- **dbh-cli** — Agent 直接调用 dbh CLI 查询和操作数据库，管理连接、执行 SQL、MongoDB JSON 或 Redis 命令、导出结果；使用 dbh 读写数据或查看结构时触发 （`skills/dbh-cli`）
-- **dbh-erd** — 新增或修改 SQL、ORM 查询与模型、数据访问层或数据库迁移前，使用 dbh erd 查询项目 .dbh/ 中本次涉及的表、字段与关系，即使用户没提 ERD （`skills/dbh-erd`）
+- **dbh-cli** — 需要管理数据库连接、查看实际表结构和索引、执行 SQL 或其他数据库命令、读写或导入导出数据、查看执行计划时，直接运行 dbh CLI 并核对结果 （`skills/dbh-cli`）
+- **dbh-erd** — 新增或修改 SQL、ORM 查询或模型、数据访问层或数据库迁移前，即使用户未提 ERD，也先用 dbh erd 查询项目 .dbh/ 中的表、字段、关联关系和 JOIN 路径 （`skills/dbh-erd`）
 <!-- SKILLS:END -->
 
 ## 模块文档索引

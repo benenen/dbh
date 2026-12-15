@@ -1,6 +1,6 @@
 ---
 name: dbh-erd
-description: 新增或修改 SQL、ORM 查询与模型、数据访问层或数据库迁移前，使用 dbh erd 查询项目 .dbh/ 中本次涉及的表、字段与关系，即使用户没提 ERD。也用于排查数据库关系、查找 JOIN 路径和维护 DBML 模型。
+description: 新增或修改 SQL、ORM 查询或模型、数据访问层或数据库迁移前，即使用户未提 ERD，也先用 dbh erd 查询项目 .dbh/ 中的表、字段、关联关系和 JOIN 路径。也用于按字段找表、生成、同步和校验 DBML 模型。
 ---
 
 # 用 dbh erd 维护关系模型
