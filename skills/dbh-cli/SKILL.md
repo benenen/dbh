@@ -115,7 +115,7 @@ dbh exec docker-mongo --db dbh_test --sql '{"find":"agent_demo","filter":{"_id":
 | `sqlite` | `/path/to/app.db` | SQL；不支持服务器数据库列表或切库 |
 | `postgres` | `postgres://USER:PASSWORD@HOST:5432/DB?sslmode=require` | SQL；切库重新连接 |
 | `mysql` | `USER:PASSWORD@tcp(HOST:3306)/DB?parseTime=true` | SQL；切库保留当前会话 |
-| `mongo` | `mongodb://USER:PASSWORD@HOST:27017/DB?authSource=admin` | 原生 JSON；切库复用客户端，新库在写入后出现 |
+| `mongo` | `mongodb://USER:PASSWORD@HOST:27017/DB?authSource=admin` | 单集合 SELECT 或原生 JSON；切库复用客户端，新库在写入后出现 |
 | `clickhouse` | `clickhouse://USER:PASSWORD@HOST:9000/DB` | SQL；切库重新连接；也支持 HTTP/HTTPS DSN，HTTPS 加 `?secure=true` |
 | `redis` | `redis://USER:PASSWORD@HOST:6379/0`（TLS 用 `rediss://`；集群用 `redis+cluster://`，哨兵用 `redis+sentinel://`） | redis-cli 风格命令，一行一条；`--db` 取数字，切库重新连接 |
 | `mssql` | `sqlserver://USER:PASSWORD@HOST:1433?database=DB` | SQL（方括号标识符）；切库重新连接 |
@@ -137,14 +137,15 @@ PostgreSQL/ClickHouse 切库成功后原会话设置、临时表和未提交事�
 
 SQLite/PostgreSQL/MySQL 需要事务时，在同一次批量执行或交互会话中显式提交 `BEGIN ... COMMIT`。ClickHouse 不套用此事务流程，MongoDB JSON 命令也不按 SQL 事务处理。
 
-MongoDB 使用命令文档，不执行 mongosh JavaScript：
+MongoDB 支持单集合 SELECT（字段、WHERE、LIKE、ORDER BY、LIMIT、COUNT(*)）和原生 JSON 命令，写入或复杂聚合用 JSON，不执行 mongosh JavaScript。
 
 ```bash
+dbh exec docker-mongo --db dbh_test 'SELECT name FROM users ORDER BY name LIMIT 10' --format tsv
 dbh exec docker-mongo --db dbh_test --sql '{"find":"dbh_demo","filter":{},"limit":20}' --format json
 dbh exec docker-mongo --sql '{"aggregate":"dbh_demo","pipeline":[{"$match":{"name":"hello dbh"}}],"cursor":{}}' --format json
 ```
 
-MongoDB JSON 输出保留嵌套字段及 BSON 扩展 JSON；表格/CSV 每条文档作为完整 JSON 文本显示。
+MongoDB JSON 输出保留嵌套字段及 BSON 扩展 JSON；原生命令和 SELECT * 在表格/CSV 中每条文档作为完整 JSON 文本显示，指定字段时按列显示。
 
 Redis 使用 redis-cli 风格命令，每行一条，不加分号；含空格的参数用引号：
 

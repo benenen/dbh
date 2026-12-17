@@ -1,4 +1,4 @@
-// Package mongo implements native MongoDB JSON commands and collection metadata.
+// Package mongo implements MongoDB SELECT queries, JSON commands and collection metadata.
 package mongo
 
 import (
@@ -57,8 +57,8 @@ func (Driver) Open(ctx context.Context, dsn string, dial database.Dial) (databas
 }
 func (Driver) Syntax() database.Syntax {
 	return database.Syntax{JSONCommands: true, BackslashEscapes: true,
-		HelpText:        "MongoDB accepts native JSON command documents. Press Enter when complete.\nUse ; between commands in batch input.\n",
-		CompletionWords: strings.Fields("find filter insert documents update updates delete deletes aggregate pipeline count distinct listCollections listIndexes create drop ping")}
+		HelpText:        "MongoDB accepts SELECT queries ending in ; and native JSON commands ending with Enter.\nUse ; between commands in batch input.\n",
+		CompletionWords: strings.Fields("find filter insert documents update updates delete deletes aggregate pipeline count distinct listCollections listIndexes create drop ping SELECT FROM WHERE AND OR IN IS NOT NULL LIKE ORDER BY ASC DESC LIMIT OFFSET COUNT AS TRUE FALSE ObjectId")}
 }
 func (Driver) SwitchDatabase(_ context.Context, conn database.Connection, _ string, name string, _ database.Dial) (database.Connection, error) {
 	if err := validateName(name); err != nil {
@@ -157,6 +157,9 @@ func (c *connection) Query(ctx context.Context, text string, args ...any) (datab
 	if len(args) != 0 {
 		return nil, fmt.Errorf("MongoDB commands do not accept SQL parameters")
 	}
+	if !strings.HasPrefix(strings.TrimSpace(text), "{") {
+		return c.selectRows(ctx, text)
+	}
 	var command bson.D
 	if err := bson.UnmarshalExtJSON([]byte(text), false, &command); err != nil {
 		return nil, fmt.Errorf("expected a MongoDB JSON command: %w", err)
@@ -218,9 +221,15 @@ type rows struct {
 	cursor   *mongodb.Cursor
 	single   bson.Raw
 	consumed bool
+	fields   []string
 }
 
-func (*rows) Columns() ([]string, error) { return []string{"document"}, nil }
+func (r *rows) Columns() ([]string, error) {
+	if len(r.fields) > 0 {
+		return r.fields, nil
+	}
+	return []string{"document"}, nil
+}
 func (r *rows) Next() bool {
 	if r.cursor != nil {
 		return r.cursor.Next(r.ctx)
@@ -245,6 +254,9 @@ func (r *rows) Row() (database.Row, error) {
 	var document map[string]any
 	if err := decoder.Decode(&document); err != nil {
 		return database.Row{}, err
+	}
+	if len(r.fields) > 0 {
+		return projectedRow(r.fields, document)
 	}
 	return database.Row{Values: []any{string(encoded)}, Object: document}, nil
 }

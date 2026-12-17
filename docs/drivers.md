@@ -4,7 +4,27 @@ SQLite、PostgreSQL、MySQL 使用标准 SQL，见 [执行语句与输出格式]
 
 ## MongoDB
 
-MongoDB 使用原生 JSON 命令文档，不执行 SQL 或 mongosh JavaScript。例如：
+MongoDB 支持单集合 SQL 查询和原生 JSON 命令。交互终端里用 `;` 提交 SQL，完整的 JSON 命令按 Enter 提交。可以在同一个连接里交替使用两种语法。
+
+```bash
+dbh exec mongo --db app "SELECT name, profile.city FROM users WHERE name LIKE '%张%' ORDER BY created_at DESC LIMIT 10"
+dbh exec mongo --db app 'SELECT COUNT(*) AS total FROM users WHERE active = true'
+```
+
+```sql
+SELECT * FROM users LIMIT 10;
+SELECT _id, name FROM users WHERE _id = ObjectId('507f1f77bcf86cd799439011');
+SELECT name, age FROM users
+WHERE (age >= 18 AND age < 30) OR name IN ('Alice', 'Bob')
+ORDER BY age DESC, name ASC LIMIT 10 OFFSET 20;
+```
+
+- `FROM` 指向当前库的集合。用 `\use` 或 `--db` 切库。含连字符的集合名可以用双引号或反引号包裹，字符串用单引号，内部单引号写成 `''`。
+- `SELECT *` 保留完整文档。指定字段时按列输出，点号表示嵌套路径，缺失值显示为 NULL。`COUNT(*)` 返回一行，默认列名为 `count`，可用 `AS` 改名。
+- `WHERE` 支持 `=`、`!=`、`<>`、`<`、`<=`、`>`、`>=`、`IN`、`IS NULL`、`IS NOT NULL`、`LIKE`，以及括号、`AND` 和 `OR`。比较沿用 MongoDB 的类型和数组匹配规则。`IS NULL` 也匹配缺失字段。`LIKE` 区分大小写，`%` 匹配任意长度，`_` 匹配单个字符。
+- dbh 把查询转换为 MongoDB 的查询和计数操作。支持多字段排序及 `LIMIT n OFFSET m`、`LIMIT m, n`。SQL 暂不支持 JOIN、GROUP BY、子查询、写操作和 `--param`。复杂聚合或写入请用原生 JSON 命令。终端不执行 mongosh JavaScript。
+
+原生命令示例
 
 ```bash
 dbh c mongo --sql '{"insert":"users","documents":[{"name":"Alice"}]}' --format json
@@ -12,9 +32,9 @@ dbh c mongo --sql '{"find":"users","filter":{"name":"Alice"},"batchSize":100}' -
 dbh c mongo --sql '{"aggregate":"users","pipeline":[{"$match":{"name":"Alice"}}],"cursor":{}}' --format json
 ```
 
-MongoDB 沿用 `--sql` / `--file` / stdin 输入入口；多条命令用 `;` 分隔。JSON 输出保留完整文档、嵌套对象和 BSON 扩展 JSON 类型，并读取游标后续批次；表格/CSV 使用 `document` 列保存完整 JSON 文档。写入命令输出服务器响应，写入错误使批处理停止并以非零状态退出。
+MongoDB 沿用 `--sql` / `--file` / stdin 输入入口；多条命令用 `;` 分隔。原生命令的 JSON 输出保留完整文档、嵌套对象和 BSON 扩展 JSON 类型，并读取游标后续批次；表格/CSV 使用 `document` 列保存完整 JSON 文档。写入命令输出服务器响应，写入错误使批处理停止并以非零状态退出。
 
-MongoDB 交互输入使用 JSON 文档，完整文档按 Enter 即执行，也支持多行输入和 `;`。`\tables` 列出集合；字段提示采样集合的一条文档，`\describe COLLECTION` 显示样本文档与索引，`\indexes COLLECTION` 列出索引定义。
+`\tables` 列出集合；字段提示采样集合的一条文档，`\describe COLLECTION` 显示样本文档与索引，`\indexes COLLECTION` 列出索引定义。
 
 ## Redis
 

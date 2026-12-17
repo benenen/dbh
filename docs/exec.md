@@ -27,11 +27,11 @@ dbh exec local 'SELECT * FROM users' --format tsv   # 紧凑格式，适合 AI a
 
 ## exec 命令
 
-`exec NAME [QUERY]`（简写 `x`）支持位置参数语句、`--sql/-e`、`--file/-f` 或标准输入，执行完退出；支持 `--format`、`-o/--output`（全部语句成功后原子写入文件）、`--timeout`、`--no-history`、`--param`、`--stats`、`--max-rows` 和 `--table-batch-size`。`--db` 可省略（`connect` 同样支持 `--db`），默认使用连接 DSN 中的数据库；指定时先切换服务器数据库，不修改已保存配置。MySQL、PostgreSQL、MongoDB、ClickHouse 和 Redis（数据库编号）支持切换，SQLite 不支持 `--db`。MongoDB 的 QUERY 使用原生 JSON 命令。
+`exec NAME [QUERY]`（简写 `x`）支持位置参数语句、`--sql/-e`、`--file/-f` 或标准输入，执行完退出；支持 `--format`、`-o/--output`（全部语句成功后原子写入文件）、`--timeout`、`--no-history`、`--param`、`--stats`、`--max-rows` 和 `--table-batch-size`。`--db` 可省略（`connect` 同样支持 `--db`），默认使用连接 DSN 中的数据库；指定时先切换服务器数据库，不修改已保存配置。MySQL、PostgreSQL、MongoDB、ClickHouse 和 Redis（数据库编号）支持切换，SQLite 不支持 `--db`。MongoDB 的 QUERY 支持[单集合 SELECT 或原生 JSON 命令](drivers.md#mongodb)。
 
 ## 参数绑定
 
-`exec` 的 `--param` 按顺序绑定 JSON 标量，可重复使用。支持字符串、数值、布尔值和 `null`；不接受数组或对象。保留数据库原生占位符，MySQL/SQLite 常用 `?`，PostgreSQL 用 `$1`、`$2`，ClickHouse 按驱动使用 `?`。绑定只允许一条 SQL，MongoDB/Redis 使用各自原生命令文档或参数。
+`exec` 的 `--param` 按顺序绑定 JSON 标量，可重复使用。支持字符串、数值、布尔值和 `null`；不接受数组或对象。保留数据库原生占位符，MySQL/SQLite 常用 `?`，PostgreSQL 用 `$1`、`$2`，ClickHouse 按驱动使用 `?`。绑定只允许一条 SQL，MongoDB 和 Redis 暂不支持 `--param`。
 
 ```bash
 dbh exec local 'SELECT * FROM users WHERE id = ?' --param 42 --format tsv

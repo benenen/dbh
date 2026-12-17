@@ -219,7 +219,8 @@ func (c *completer) candidates(line []rune, pos int) ([]string, string) {
 		start--
 	}
 	prefix := string(line[start:pos])
-	sqlMode := !c.syntax.JSONCommands && !c.syntax.LineCommands && !c.syntax.HTTPCommands && !strings.HasPrefix(prefix, `\`)
+	jsonMode := c.syntax.JSONCommands && strings.HasPrefix(strings.TrimSpace(string(line)), "{")
+	sqlMode := !jsonMode && !c.syntax.LineCommands && !c.syntax.HTTPCommands && !strings.HasPrefix(prefix, `\`)
 	var before []sqlToken
 	if sqlMode {
 		before = contextTokens(string(line[:start]), c.syntax)
@@ -454,7 +455,7 @@ func completionAllowed(input, driver string) bool {
 	if err != nil {
 		return false
 	}
-	if backend.Syntax().JSONCommands || backend.Syntax().HTTPCommands {
+	if (backend.Syntax().JSONCommands && strings.HasPrefix(strings.TrimSpace(input), "{")) || backend.Syntax().HTTPCommands {
 		return true
 	}
 	if backend.Syntax().LineCommands {

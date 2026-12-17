@@ -572,7 +572,7 @@ func completionIdentifier(name string, syntax database.Syntax) string {
 // queryTableName extracts a concise table or collection name summary from a
 // query for interactive pager and row-detail headers.
 func queryTableName(query string, syntax database.Syntax) string {
-	if syntax.JSONCommands {
+	if syntax.JSONCommands && strings.HasPrefix(strings.TrimSpace(query), "{") {
 		var doc map[string]any
 		if json.Unmarshal([]byte(strings.TrimSpace(query)), &doc) == nil {
 			for _, key := range []string{"find", "aggregate", "distinct", "count", "listIndexes"} {

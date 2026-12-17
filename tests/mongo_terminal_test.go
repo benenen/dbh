@@ -30,6 +30,12 @@ func TestMongoTerminalCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	term := f.openTerminal("mongo", "--no-history")
+	term.exchange("sel", "SELECT")
+	term.exchange("\x03", "mongo/"+current.DB+"> ")
+	term.exchange("SELECT name FROM dbh_e2e_", collection)
+	term.exchange("\x03", "mongo/"+current.DB+"> ")
+	term.exchange("SELECT name FROM "+collection+"\r", "...> ")
+	term.exchange("WHERE _id = 1;\r", `"name":"hello"`)
 	term.exchange(`{"fi`, "find")
 	term.exchange("\x03", "mongo/"+current.DB+"> ")
 	term.exchange("{\"ping\":\r", "...> ")
