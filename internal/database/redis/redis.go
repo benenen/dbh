@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/benenen/dbh/internal/database"
 	goredis "github.com/redis/go-redis/v9"
@@ -69,6 +70,32 @@ func wrapProxyDialer(dial database.Dial, tlsCfg *tls.Config) func(ctx context.Co
 	}
 }
 
+func normalizeRedisScheme(dsn string) string {
+	idx := strings.Index(dsn, "://")
+	if idx <= 0 {
+		return dsn
+	}
+	scheme := strings.ToLower(dsn[:idx])
+	var target string
+	switch scheme {
+	case "valkey", "dragonfly", "keydb", "garnet":
+		target = "redis"
+	case "valkeys":
+		target = "rediss"
+	case "valkey+cluster":
+		target = "redis+cluster"
+	case "valkeys+cluster":
+		target = "rediss+cluster"
+	case "valkey+sentinel":
+		target = "redis+sentinel"
+	case "valkeys+sentinel":
+		target = "rediss+sentinel"
+	default:
+		return dsn
+	}
+	return target + dsn[idx:]
+}
+
 func parseClusterOrSentinel(dsn string, db int, dial database.Dial) (*connection, bool, error) {
 	lower := strings.ToLower(dsn)
 	var mode, rest string
@@ -100,29 +127,52 @@ func parseClusterOrSentinel(dsn string, db int, dial database.Dial) (*connection
 		} else {
 			user = userInfo
 		}
+		var err error
+		if user, err = url.PathUnescape(user); err != nil {
+			return nil, true, fmt.Errorf("invalid Redis %s URL username: %w", mode, err)
+		}
+		if pass, err = url.PathUnescape(pass); err != nil {
+			return nil, true, fmt.Errorf("invalid Redis %s URL password: %w", mode, err)
+		}
 	}
 	u, err := url.Parse("http://placeholder" + pathAndQuery)
 	if err != nil {
 		return nil, true, fmt.Errorf("invalid Redis %s URL: %w", mode, err)
 	}
-	addrs := strings.Split(authority, ",")
-	for i := range addrs {
-		addrs[i] = strings.TrimSpace(addrs[i])
-		if addrs[i] != "" && !strings.Contains(addrs[i], ":") {
-			if mode == "sentinel" {
-				addrs[i] += ":26379"
-			} else {
-				addrs[i] += ":6379"
-			}
-		}
+	defaultPort := "6379"
+	if mode == "sentinel" {
+		defaultPort = "26379"
 	}
-	if len(addrs) == 0 || addrs[0] == "" {
+	rawAddrs := strings.Split(authority, ",")
+	addrs := make([]string, 0, len(rawAddrs))
+	for _, raw := range rawAddrs {
+		addr := strings.TrimSpace(raw)
+		if addr == "" {
+			continue
+		}
+		if h, p, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			if h == "" || p == "" {
+				return nil, true, fmt.Errorf("invalid Redis %s URL: missing host", mode)
+			}
+			addrs = append(addrs, addr)
+			continue
+		}
+		host := strings.TrimPrefix(strings.TrimSuffix(addr, "]"), "[")
+		if host == "" {
+			return nil, true, fmt.Errorf("invalid Redis %s URL: missing host", mode)
+		}
+		addrs = append(addrs, net.JoinHostPort(host, defaultPort))
+	}
+	if len(addrs) == 0 {
 		return nil, true, fmt.Errorf("invalid Redis %s URL: missing host", mode)
 	}
 	q := u.Query()
 	var tlsCfg *tls.Config
 	if useTLS {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		if strings.EqualFold(q.Get("insecure"), "true") || q.Get("insecure") == "1" {
+			tlsCfg.InsecureSkipVerify = true
+		}
 	}
 	var dialer func(ctx context.Context, network, address string) (net.Conn, error)
 	if dial != nil {
@@ -169,6 +219,7 @@ func parseClusterOrSentinel(dsn string, db int, dial database.Dial) (*connection
 		DB:                    db,
 		TLSConfig:             tlsCfg,
 		Dialer:                dialer,
+		PoolSize:              1,
 		MaxRetries:            -1,
 		ContextTimeoutEnabled: true,
 		DisableIdentity:       true,
@@ -178,6 +229,7 @@ func parseClusterOrSentinel(dsn string, db int, dial database.Dial) (*connection
 
 // open connects to db, or to the URL's database when db is negative.
 func open(ctx context.Context, dsn string, db int, dial database.Dial) (database.Connection, error) {
+	dsn = normalizeRedisScheme(dsn)
 	if c, handled, err := parseClusterOrSentinel(dsn, db, dial); handled {
 		if err != nil {
 			return nil, err
@@ -251,6 +303,9 @@ func (Driver) Databases(ctx context.Context, conn database.Connection) ([]string
 	if err != nil {
 		return nil, err
 	}
+	if c.mode == "cluster" {
+		return []string{"0"}, nil
+	}
 	info, err := c.conn.Info(ctx, "keyspace").Result()
 	if err != nil {
 		return nil, err
@@ -282,18 +337,50 @@ func (Driver) Tables(ctx context.Context, conn database.Connection) ([]string, e
 		return nil, err
 	}
 	seen := map[string]bool{}
-	var cursor uint64
-	for {
-		keys, next, err := c.conn.Scan(ctx, cursor, "", maxKeys).Result()
+	if cc, ok := c.client.(*goredis.ClusterClient); ok {
+		var mu sync.Mutex
+		err := cc.ForEachMaster(ctx, func(ctx context.Context, shard *goredis.Client) error {
+			var cursor uint64
+			for {
+				mu.Lock()
+				full := len(seen) >= maxKeys
+				mu.Unlock()
+				if full {
+					return nil
+				}
+				keys, next, err := shard.Scan(ctx, cursor, "", maxKeys).Result()
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				for _, key := range keys {
+					seen[key] = true
+				}
+				full = len(seen) >= maxKeys
+				mu.Unlock()
+				cursor = next
+				if cursor == 0 || full {
+					return nil
+				}
+			}
+		})
 		if err != nil {
 			return nil, err
 		}
-		for _, key := range keys {
-			seen[key] = true
-		}
-		cursor = next
-		if cursor == 0 || len(seen) >= maxKeys {
-			break
+	} else {
+		var cursor uint64
+		for {
+			keys, next, err := c.conn.Scan(ctx, cursor, "", maxKeys).Result()
+			if err != nil {
+				return nil, err
+			}
+			for _, key := range keys {
+				seen[key] = true
+			}
+			cursor = next
+			if cursor == 0 || len(seen) >= maxKeys {
+				break
+			}
 		}
 	}
 	names := make([]string, 0, len(seen))
