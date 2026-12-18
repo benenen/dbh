@@ -15,7 +15,20 @@ type Driver struct{}
 var _ database.Driver = Driver{}
 var _ database.DDLProvider = Driver{}
 
+// IsRemoteURL reports whether dsn targets a remote libSQL / Turso HTTP endpoint.
+func IsRemoteURL(dsn string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dsn))
+	return strings.HasPrefix(lower, "libsql://") ||
+		strings.HasPrefix(lower, "libsql+https://") ||
+		strings.HasPrefix(lower, "libsql+http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "http://")
+}
+
 func (Driver) Open(ctx context.Context, dsn string, dial database.Dial) (database.Connection, error) {
+	if IsRemoteURL(dsn) {
+		return openLibSQL(ctx, dsn, dial)
+	}
 	if dial != nil {
 		return nil, fmt.Errorf("proxies are not supported for SQLite")
 	}
