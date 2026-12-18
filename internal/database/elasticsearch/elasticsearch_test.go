@@ -137,10 +137,98 @@ func TestElasticsearchDriver(t *testing.T) {
 
 func TestHTTPErrorPrefix(t *testing.T) {
 	for status := 400; status < 600; status++ {
-		for _, body := range []string{"", "unavailable", `{"error":{"reason":"missing"}}`, `{"error":{"type":"index","reason":"missing"}}`} {
+		for _, body := range []string{
+			"",
+			"unavailable",
+			`{"error":{"reason":"missing"}}`,
+			`{"error":{"type":"index","reason":"missing"}}`,
+			`{"error":{"type":"SyntaxCheckException","reason":"Invalid SQL","details":"unexpected token"}}`,
+			`{"error":"no handler found"}`,
+			`{"message":"Unauthorized"}`,
+		} {
 			if err := formatESError(status, []byte(body)); !strings.HasPrefix(err.Error(), "elasticsearch ") {
 				t.Fatalf("status %d body %q: %v", status, body, err)
 			}
+		}
+	}
+}
+
+func TestOpenSearchCompatibility(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			_, _ = io.WriteString(w, `{"name":"os-node-1","version":{"distribution":"opensearch","number":"2.15.0"}}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/_plugins/_sql":
+			_, _ = io.WriteString(w, `{"schema":[{"name":"name","type":"text"},{"name":"cnt","alias":"total","type":"long"}],"datarows":[["Alice",3]]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/_plugins/_ppl":
+			_, _ = io.WriteString(w, `{"schema":[{"name":"host","type":"keyword"},{"name":"status","type":"integer"}],"datarows":[["web-1",200]]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/_plugins/_bad":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"type":"SyntaxCheckException","reason":"Invalid SQL","details":"unexpected token"}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/_str_err":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"no handler found"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/_auth_err":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"Unauthorized"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dsn := "opensearch://" + strings.TrimPrefix(srv.URL, "http://")
+	ctx := context.Background()
+	conn, err := (Driver{}).Open(ctx, dsn, nil)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dsn, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	sqlRows, err := conn.Query(ctx, `POST /_plugins/_sql {"query":"SELECT name, COUNT(*) AS total FROM users GROUP BY name"}`)
+	if err != nil {
+		t.Fatalf("_plugins/_sql query: %v", err)
+	}
+	cols, err := sqlRows.Columns()
+	if err != nil || len(cols) != 2 || cols[0] != "name" || cols[1] != "total" {
+		t.Fatalf("_plugins/_sql cols = (%v, %v), want [name total]", cols, err)
+	}
+	if !sqlRows.Next() {
+		t.Fatal("expected 1 _plugins/_sql row")
+	}
+	row, err := sqlRows.Row()
+	if err != nil {
+		t.Fatalf("Row: %v", err)
+	}
+	if row.Values[0] != "Alice" || row.Values[1].(json.Number).String() != "3" {
+		t.Fatalf("unexpected row values: %#v", row.Values)
+	}
+	_ = sqlRows.Close()
+
+	pplRows, err := conn.Query(ctx, `POST /_plugins/_ppl {"query":"source=logs | fields host, status"}`)
+	if err != nil {
+		t.Fatalf("_plugins/_ppl query: %v", err)
+	}
+	pplCols, err := pplRows.Columns()
+	if err != nil || len(pplCols) != 2 || pplCols[0] != "host" || pplCols[1] != "status" {
+		t.Fatalf("_plugins/_ppl cols = (%v, %v), want [host status]", pplCols, err)
+	}
+	if !pplRows.Next() {
+		t.Fatal("expected 1 _plugins/_ppl row")
+	}
+	_ = pplRows.Close()
+
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{`POST /_plugins/_bad {"query":"bad"}`, "unexpected token"},
+		{`GET /_str_err`, "no handler found"},
+		{`GET /_auth_err`, "Unauthorized"},
+	} {
+		if _, err := conn.Query(ctx, tc.cmd); err == nil || !strings.HasPrefix(err.Error(), "elasticsearch ") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("cmd %q err = %v, want prefix elasticsearch and substring %q", tc.cmd, err, tc.want)
 		}
 	}
 }

@@ -33,7 +33,16 @@ type connection struct {
 
 func (Driver) Open(ctx context.Context, dsn string, dial database.Dial) (database.Connection, error) {
 	parsed, err := url.Parse(dsn)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("invalid Elasticsearch connection URI")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+	case "elasticsearch", "es", "opensearch":
+		parsed.Scheme = "http"
+	case "elasticsearch+https", "es+https", "opensearch+https", "elastics", "opensearchs":
+		parsed.Scheme = "https"
+	default:
 		return nil, fmt.Errorf("invalid Elasticsearch connection URI")
 	}
 
@@ -97,8 +106,8 @@ func (Driver) Syntax() database.Syntax {
 	return database.Syntax{
 		HTTPCommands:     true,
 		BackslashEscapes: true,
-		HelpText:         "Elasticsearch accepts HTTP REST commands (e.g. GET /_cat/indices, POST /idx/_search {...}).\nPress Enter when complete; use ; between commands in batch input.\n",
-		CompletionWords:  strings.Fields("GET POST PUT DELETE HEAD PATCH _search _doc _mapping _settings _cat/indices _cat/health _cat/nodes _count _sql _refresh _analyze"),
+		HelpText:         "Elasticsearch/OpenSearch accepts HTTP REST commands (e.g. GET /_cat/indices, POST /idx/_search {...}).\nPress Enter when complete; use ; between commands in batch input.\n",
+		CompletionWords:  strings.Fields("GET POST PUT DELETE HEAD PATCH _search _doc _mapping _settings _cat/indices _cat/health _cat/nodes _count _sql _plugins/_sql _plugins/_ppl _refresh _analyze"),
 	}
 }
 
@@ -407,6 +416,12 @@ func parseResponseRows(body []byte) database.Rows {
 				return rowsFromESSQL(colsRaw, rowsRaw)
 			}
 		}
+		// OpenSearch SQL / PPL response: schema + datarows
+		if schemaRaw, ok := v["schema"].([]any); ok {
+			if dataRowsRaw, ok := v["datarows"].([]any); ok {
+				return rowsFromOpenSearchSQL(schemaRaw, dataRowsRaw)
+			}
+		}
 	}
 	return database.NewJSONRows(parsed)
 }
@@ -435,6 +450,24 @@ func rowsFromESSQL(colsRaw, rowsRaw []any) database.Rows {
 			cols[i], _ = m["name"].(string)
 		}
 	}
+	return rowsFromTabular(cols, rowsRaw)
+}
+
+func rowsFromOpenSearchSQL(schemaRaw, rowsRaw []any) database.Rows {
+	cols := make([]string, len(schemaRaw))
+	for i, c := range schemaRaw {
+		if m, ok := c.(map[string]any); ok {
+			if alias, ok := m["alias"].(string); ok && alias != "" {
+				cols[i] = alias
+			} else {
+				cols[i], _ = m["name"].(string)
+			}
+		}
+	}
+	return rowsFromTabular(cols, rowsRaw)
+}
+
+func rowsFromTabular(cols []string, rowsRaw []any) database.Rows {
 	rows := make([]database.Row, 0, len(rowsRaw))
 	for _, r := range rowsRaw {
 		arr, ok := r.([]any)
@@ -453,15 +486,36 @@ func rowsFromESSQL(colsRaw, rowsRaw []any) database.Rows {
 func formatESError(status int, body []byte) error {
 	var errResp struct {
 		Error struct {
-			Type   string `json:"type"`
-			Reason string `json:"reason"`
+			Type    string `json:"type"`
+			Reason  string `json:"reason"`
+			Details string `json:"details"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &errResp) == nil && (errResp.Error.Reason != "" || errResp.Error.Type != "") {
-		if errResp.Error.Type != "" && errResp.Error.Reason != "" {
-			return fmt.Errorf("elasticsearch %d (%s): %s", status, errResp.Error.Type, errResp.Error.Reason)
+	if json.Unmarshal(body, &errResp) == nil && (errResp.Error.Reason != "" || errResp.Error.Type != "" || errResp.Error.Details != "") {
+		detail := errResp.Error.Reason
+		if errResp.Error.Details != "" && errResp.Error.Details != errResp.Error.Reason {
+			if detail != "" {
+				detail += ": " + errResp.Error.Details
+			} else {
+				detail = errResp.Error.Details
+			}
 		}
-		return fmt.Errorf("elasticsearch %d: %s%s", status, errResp.Error.Type, errResp.Error.Reason)
+		if errResp.Error.Type != "" && detail != "" {
+			return fmt.Errorf("elasticsearch %d (%s): %s", status, errResp.Error.Type, detail)
+		}
+		return fmt.Errorf("elasticsearch %d: %s%s", status, errResp.Error.Type, detail)
+	}
+	var strErr struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &strErr) == nil {
+		if strErr.Error != "" {
+			return fmt.Errorf("elasticsearch %d: %s", status, strErr.Error)
+		}
+		if strErr.Message != "" {
+			return fmt.Errorf("elasticsearch %d: %s", status, strErr.Message)
+		}
 	}
 	msg := strings.TrimSpace(string(body))
 	if msg != "" {
