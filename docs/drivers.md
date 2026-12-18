@@ -46,9 +46,12 @@ dbh exec cache --db 1 'HGETALL user:1' --format json
 printf 'RPUSH queue a b\nLRANGE queue 0 -1\n' | dbh c cache
 ```
 
-参数按 redis-cli 规则解析：双引号支持 `\n`、`\t`、`\xHH` 等转义，单引号只转义 `\'`。字符串、整数和 nil 输出为单行 `value` 列（nil 显示为 `NULL`）；数组每个元素一行；哈希、`CONFIG GET` 等映射结果输出 `field`/`value` 两列；嵌套数组（如 `XRANGE`）在表格/CSV 中显示为 JSON 文本，JSON 输出保留嵌套结构。会话固定使用一条连接，`SELECT`、`MULTI`/`EXEC` 在同一会话中持续有效；连接中断不会自动重试命令，避免重复写入。仅支持单机部署，暂不支持 Cluster 和 Sentinel。
+参数按 redis-cli 规则解析：双引号支持 `\n`、`\t`、`\xHH` 等转义，单引号只转义 `\'`。字符串、整数和 nil 输出为单行 `value` 列（nil 显示为 `NULL`）；数组每个元素一行；哈希、`CONFIG GET` 等映射结果输出 `field`/`value` 两列；嵌套数组（如 `XRANGE`）在表格/CSV 中显示为 JSON 文本，JSON 输出保留嵌套结构。单机与 Sentinel 会话固定使用单条连接，`SELECT`、`MULTI`/`EXEC` 在同一会话中持续有效；连接中断不会自动重试命令，避免重复写入。
 
-Redis 交互输入按 Enter 执行当前行，引号未闭合时继续换行。`\database` 列出有 key 的数据库编号和当前库，`\use N` 重新连接到第 N 号库；`\tables` 用 `SCAN` 列出当前库最多 1000 个 key；`\describe KEY` 显示类型、TTL（秒）、编码和长度，Redis 没有索引，`\indexes` 会提示不支持。候选包含常用命令名和扫描到的 key。
+Redis 交互输入按 Enter 执行当前行，引号未闭合时继续换行。`\database` 列出有 key 的数据库编号和当前库（Cluster 模式固定为 `0`），`\use N` 重新连接到第 N 号库；`\tables` 用 `SCAN` 列出当前库最多 1000 个 key（Cluster 模式会遍历全部主分片），`\describe KEY` 显示类型、TTL（秒）、编码和长度，Redis 没有索引，`\indexes` 会提示不支持。候选包含常用命令名和扫描到的 key。
+
+- **部署模式**：支持单机（`redis://`、`rediss://`）、Cluster（`redis+cluster://`、`rediss+cluster://`，逗号分隔多节点，仅支持 db `0`）和 Sentinel（`redis+sentinel://`、`rediss+sentinel://`，支持 `?master_name=...&sentinel_username=...&sentinel_password=...`）；TLS 模式均支持 `?insecure=true`。
+- **兼容协议**：直接兼容 Valkey（`valkey://`、`valkeys://`、`valkey+cluster://`、`valkey+sentinel://`）、Dragonfly（`dragonfly://`）、KeyDB（`keydb://`）和 Garnet（`garnet://`）。
 
 ## ClickHouse
 
@@ -70,9 +73,9 @@ Trino 使用官方 `trino-go-client`，支持 `http://`、`https://` 与 `trino:
 
 达梦使用纯 Go 驱动 `gitee.com/chunanyong/dm`（DSN 形如 `dm://SYSDBA:password@localhost:5236`），暂不支持 `--proxy` 代理链。`\database` 列出 Schema，`\use` 在当前会话执行 `SET SCHEMA` 切换 Schema；`\tables`、`\describe` 与 `\indexes` 读取当前 Schema 下的表/视图、列注释与索引。
 
-## Elasticsearch（`elasticsearch`）
+## Elasticsearch / OpenSearch（`elasticsearch`）
 
-Elasticsearch 使用 HTTP REST + JSON 命令（`GET|POST|PUT|DELETE|HEAD|PATCH <path> [JSON body]`），支持 Basic Auth、`?api_key=...`、`?insecure=true` 与 `--proxy` 代理链。相对路径会自动拼接当前默认索引（可用 `--db` 或 `\use INDEX` 切换）。`\tables` / `\database` 列出索引，`\describe INDEX` 展开 `_mapping` 字段与类型；搜索响应（`hits.hits`）和 `_sql` 响应可直接以表格/CSV/JSON/TSV 输出。
+Elasticsearch 与 OpenSearch 共用 HTTP REST + JSON 命令（`GET|POST|PUT|DELETE|HEAD|PATCH <path> [JSON body]`），支持 `http://`、`https://`、`elasticsearch://`、`opensearch://`、`opensearch+https://`、Basic Auth、`?api_key=...`、`?insecure=true` 与 `--proxy` 代理链。相对路径会自动拼接当前默认索引（可用 `--db` 或 `\use INDEX` 切换）。`\tables` / `\database` 列出索引，`\describe INDEX` 展开 `_mapping` 字段与类型；搜索响应（`hits.hits`）、Elasticsearch `_sql` 响应以及 OpenSearch `/_plugins/_sql` / `/_plugins/_ppl` 响应（`schema` + `datarows`）均可直接以表格/CSV/JSON/TSV 输出。
 
 ## Milvus（`milvus`）
 
@@ -109,3 +112,27 @@ bbolt 使用纯 Go `go.etcd.io/bbolt` 打开本地嵌入式 KV 文件（`bbolt:/
 ## OpenObserve（`openobserve`）
 
 OpenObserve 通过 HTTP REST API 执行 SQL 查询（`POST /api/{org}/_search`）、`SHOW STREAMS`、`SHOW SCHEMA <stream>` 与 `INGEST <stream> <json>` 写入，支持 Basic Auth、`?token=...&stream_type=logs|metrics|traces&tls=true` 与 `--proxy` 代理链。`\database` 列出组织，`\use ORG` 切换默认组织，`\tables` 列出流（Stream），`\describe STREAM` 查看流字段 Schema。
+
+## SQLite / libSQL（Turso，`sqlite`）
+
+除了本地 SQLite 文件和 `:memory:`，`sqlite` 驱动还通过纯 Go Hrana HTTP v2 客户端支持远程 libSQL / Turso 实例（`libsql://`、`libsql+https://`、`libsql+http://`、`http://`、`https://`）：
+
+```bash
+dbh exec 'libsql://demo-org.turso.io?authToken=YOUR_TOKEN' 'SELECT * FROM users;' --format tsv
+dbh new turso --driver libsql --dsn 'libsql://demo-org.turso.io?authToken=YOUR_TOKEN' --proxy socks5://127.0.0.1:1080
+```
+
+远程连接支持 `?authToken=...`（也支持 `auth_token` / `token`）、URL Basic Auth、`?tls=false`（仅 `libsql://`）、`?insecure=true` 与 `--proxy` 代理链，并复用 `\tables`、`\describe`、`\indexes` 和 `dbh ddl`。本地 SQLite 文件依然不支持 `--proxy`。
+
+## 兼容协议与驱动别名
+
+`--driver` 与临时直连 URL 会自动规范化为对应的底层驱动（配置文件保存规范驱动名）：
+
+| 兼容数据库 | `--driver` 别名 | 自动推断 URL Scheme | 规范驱动 |
+| --- | --- | --- | --- |
+| MariaDB、TiDB、Apache Doris、StarRocks、OceanBase（MySQL 模式）、SingleStore | `mariadb`、`tidb`、`doris`、`starrocks`、`oceanbase`、`singlestore` | `mariadb://`、`tidb://`、`doris://`、`starrocks://`、`oceanbase://`、`singlestore://` | `mysql` |
+| CockroachDB、TimescaleDB、YugabyteDB、Greenplum、Citus、Neon、QuestDB | `postgresql`、`pg`、`cockroach`、`cockroachdb`、`timescaledb`、`yugabyte`、`yugabytedb`、`greenplum`、`citus`、`neon`、`questdb` | `cockroach://`、`cockroachdb://`、`timescaledb://`、`yugabyte://`、`yugabytedb://`、`greenplum://`、`neon://`、`questdb://` | `postgres` |
+| Valkey、Dragonfly、KeyDB、Garnet | `valkey`、`dragonfly`、`keydb`、`garnet` | `valkey://`、`valkeys://`、`valkey+cluster://`、`valkeys+cluster://`、`valkey+sentinel://`、`valkeys+sentinel://`、`dragonfly://`、`keydb://`、`garnet://` | `redis` |
+| OpenSearch | `es`、`opensearch` | `elasticsearch://`、`elasticsearch+https://`、`es://`、`es+https://`、`opensearch://`、`opensearch+https://` | `elasticsearch` |
+| libSQL / Turso | `sqlite3`、`libsql`、`turso` | `libsql://`、`libsql+https://`、`libsql+http://` | `sqlite` |
+| ScyllaDB、Presto、SQL Server、MongoDB | `scylla`、`scylladb`、`presto`、`sqlserver`、`mongodb` | `scylla://`、`presto://` | `cassandra` / `trino` / `mssql` / `mongo` |

@@ -5,7 +5,7 @@ description: 需要管理数据库连接、查看实际表结构和索引、执�
 
 # 使用 dbh CLI
 
-Agent 通过终端工具直接运行本机 `dbh`，完成用户要求的数据库查询和操作，并读取实际结果；仅在用户要求示例或说明时只提供命令。支持 `sqlite`、`postgres`、`mysql`、`mssql`、`oracle`、`trino`、`dm`、`mongo`、`clickhouse`、`redis`、`elasticsearch`、`milvus`、`qdrant`、`neo4j`、`influxdb`、`tdengine`、`cassandra`、`etcd`、`bbolt` 和 `openobserve` 二十种驱动。
+Agent 通过终端工具直接运行本机 `dbh`，完成用户要求的数据库查询和操作，并读取实际结果；仅在用户要求示例或说明时只提供命令。支持 `sqlite`（含远程 `libsql://` / Turso）、`postgres`、`mysql`、`mssql`、`oracle`、`trino`、`dm`、`mongo`、`clickhouse`、`redis`（含 Cluster/Sentinel）、`elasticsearch`（含 OpenSearch）、`milvus`、`qdrant`、`neo4j`、`influxdb`、`tdengine`、`cassandra`、`etcd`、`bbolt` 和 `openobserve` 二十种驱动，并支持 `mariadb`、`tidb`、`doris`、`starrocks`、`cockroachdb`、`timescaledb`、`yugabytedb`、`valkey`、`opensearch`、`libsql`、`turso` 等兼容别名与 URL 推断。
 
 ## 选择连接与数据库
 
