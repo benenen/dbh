@@ -51,6 +51,48 @@ var drivers = []string{
 	"openobserve",
 }
 
+var aliases = map[string]string{
+	"mariadb":     "mysql",
+	"tidb":        "mysql",
+	"doris":       "mysql",
+	"starrocks":   "mysql",
+	"oceanbase":   "mysql",
+	"singlestore": "mysql",
+
+	"postgresql":  "postgres",
+	"pg":          "postgres",
+	"cockroach":   "postgres",
+	"cockroachdb": "postgres",
+	"timescaledb": "postgres",
+	"yugabyte":    "postgres",
+	"yugabytedb":  "postgres",
+	"greenplum":   "postgres",
+	"citus":       "postgres",
+	"neon":        "postgres",
+	"questdb":     "postgres",
+
+	"valkey":    "redis",
+	"dragonfly": "redis",
+	"keydb":     "redis",
+	"garnet":    "redis",
+
+	"es":         "elasticsearch",
+	"opensearch": "elasticsearch",
+
+	"sqlite3": "sqlite",
+	"libsql":  "sqlite",
+	"turso":   "sqlite",
+
+	"scylla":   "cassandra",
+	"scylladb": "cassandra",
+
+	"presto": "trino",
+
+	"sqlserver": "mssql",
+
+	"mongodb": "mongo",
+}
+
 // Drivers returns the supported driver names.
 func Drivers() []string {
 	out := make([]string, len(drivers))
@@ -58,8 +100,17 @@ func Drivers() []string {
 	return out
 }
 
+// Canonical returns the canonical driver name for a driver or compatible alias.
+func Canonical(name string) string {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	if canonical, ok := aliases[norm]; ok {
+		return canonical
+	}
+	return norm
+}
+
 func Lookup(name string) (database.Driver, error) {
-	switch name {
+	switch Canonical(name) {
 	case "bbolt":
 		return bbolt.Driver{}, nil
 	case "cassandra":

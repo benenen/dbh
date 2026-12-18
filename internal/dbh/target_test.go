@@ -17,13 +17,22 @@ func TestInferDriver(t *testing.T) {
 	}{
 		{"postgres://user:pass@localhost:5432/app", "postgres", "postgres://user:pass@localhost:5432/app", true, ""},
 		{"postgresql://localhost/app", "postgres", "postgresql://localhost/app", true, ""},
+		{"cockroachdb://root@localhost:26257/defaultdb?sslmode=disable", "postgres", "postgres://root@localhost:26257/defaultdb?sslmode=disable", true, ""},
+		{"timescaledb://ts:pass@localhost:5432/metrics", "postgres", "postgres://ts:pass@localhost:5432/metrics", true, ""},
+		{"yugabytedb://yugabyte@localhost:5433/yugabyte", "postgres", "postgres://yugabyte@localhost:5433/yugabyte", true, ""},
+		{"neon://user:pass@ep-cool.us-east-2.aws.neon.tech/neondb", "postgres", "postgres://user:pass@ep-cool.us-east-2.aws.neon.tech/neondb", true, ""},
 		{"mysql://user:p%40ss@db.local:3307/app?parseTime=true", "mysql", "user:p@ss@tcp(db.local:3307)/app?parseTime=true", true, ""},
+		{"mariadb://user:pass@db.local:3306/app", "mysql", "user:pass@tcp(db.local:3306)/app", true, ""},
+		{"tidb://root@127.0.0.1:4000/test", "mysql", "root@tcp(127.0.0.1:4000)/test", true, ""},
+		{"doris://root@127.0.0.1:9030/demo", "mysql", "root@tcp(127.0.0.1:9030)/demo", true, ""},
 		{"mysql://root@localhost/app", "mysql", "root@tcp(localhost:3306)/app", true, ""},
 		{"mysql://[::1]/app", "mysql", "tcp([::1]:3306)/app", true, ""},
 		{"root:pass@tcp(127.0.0.1:3306)/app", "mysql", "root:pass@tcp(127.0.0.1:3306)/app", true, ""},
 		{"sqlite:///tmp/demo.db", "sqlite", "/tmp/demo.db", true, ""},
 		{"sqlite3://./demo.db", "sqlite", "./demo.db", true, ""},
 		{"sqlite://:memory:", "sqlite", ":memory:", true, ""},
+		{"libsql://demo-org.turso.io?authToken=tok", "sqlite", "libsql://demo-org.turso.io?authToken=tok", true, ""},
+		{"libsql+http://127.0.0.1:8080", "sqlite", "libsql+http://127.0.0.1:8080", true, ""},
 		{":memory:", "sqlite", ":memory:", true, ""},
 		{"file:test.db?mode=ro", "sqlite", "file:test.db?mode=ro", true, ""},
 		{"./data/app.db", "sqlite", "./data/app.db", true, ""},
@@ -34,12 +43,23 @@ func TestInferDriver(t *testing.T) {
 		{"mssql://sa:pass@localhost:1433?database=app", "mssql", "sqlserver://sa:pass@localhost:1433?database=app", true, ""},
 		{"oracle://user:pass@localhost:1521/ORCLPDB1", "oracle", "oracle://user:pass@localhost:1521/ORCLPDB1", true, ""},
 		{"trino://user@localhost:8080?catalog=memory", "trino", "trino://user@localhost:8080?catalog=memory", true, ""},
+		{"presto://user@localhost:8080?catalog=memory", "trino", "trino://user@localhost:8080?catalog=memory", true, ""},
 		{"dm://SYSDBA:pass@localhost:5236", "dm", "dm://SYSDBA:pass@localhost:5236", true, ""},
 		{"mongodb://localhost:27017/app", "mongo", "mongodb://localhost:27017/app", true, ""},
 		{"mongodb+srv://cluster.example.com/app", "mongo", "mongodb+srv://cluster.example.com/app", true, ""},
 		{"clickhouse://localhost:9000/default", "clickhouse", "clickhouse://localhost:9000/default", true, ""},
 		{"redis://localhost:6379/0", "redis", "redis://localhost:6379/0", true, ""},
 		{"rediss+cluster://localhost:6379", "redis", "rediss+cluster://localhost:6379", true, ""},
+		{"valkey://localhost:6379/0", "redis", "redis://localhost:6379/0", true, ""},
+		{"valkeys://localhost:6379/0", "redis", "rediss://localhost:6379/0", true, ""},
+		{"valkey+cluster://10.0.0.1:6379,10.0.0.2:6379", "redis", "redis+cluster://10.0.0.1:6379,10.0.0.2:6379", true, ""},
+		{"valkeys+cluster://10.0.0.1:6379", "redis", "rediss+cluster://10.0.0.1:6379", true, ""},
+		{"valkey+sentinel://10.0.0.1:26379?master_name=m", "redis", "redis+sentinel://10.0.0.1:26379?master_name=m", true, ""},
+		{"valkeys+sentinel://10.0.0.1:26379?master_name=m", "redis", "rediss+sentinel://10.0.0.1:26379?master_name=m", true, ""},
+		{"dragonfly://localhost:6379", "redis", "redis://localhost:6379", true, ""},
+		{"elasticsearch://localhost:9200", "elasticsearch", "http://localhost:9200", true, ""},
+		{"opensearch://admin:pass@localhost:9200", "elasticsearch", "http://admin:pass@localhost:9200", true, ""},
+		{"opensearch+https://admin:pass@localhost:9200?insecure=true", "elasticsearch", "https://admin:pass@localhost:9200?insecure=true", true, ""},
 		{"cassandra://localhost:9042/app", "cassandra", "cassandra://localhost:9042/app", true, ""},
 		{"scylla://localhost:9042/app", "cassandra", "cassandra://localhost:9042/app", true, ""},
 		{"etcd://localhost:2379", "etcd", "etcd://localhost:2379", true, ""},
@@ -90,6 +110,7 @@ func TestAdhocDisplayNameRedactsCredentials(t *testing.T) {
 		{"mysql", "alice:s3cr3t@tcp(db.internal:3306)/app", "s3cr3t"},
 		{"sqlite", "/tmp/my weird/demo.db", ""},
 		{"sqlite", ":memory:", ""},
+		{"sqlite", "libsql://demo-org.turso.io?authToken=s3cr3t", "s3cr3t"},
 	}
 	for _, tc := range cases {
 		name := adhocDisplayName(tc.driver, tc.dsn)
@@ -99,6 +120,9 @@ func TestAdhocDisplayNameRedactsCredentials(t *testing.T) {
 		if tc.secret != "" && strings.Contains(name, tc.secret) {
 			t.Fatalf("display name %q leaked secret %q", name, tc.secret)
 		}
+	}
+	if got := adhocDisplayName("sqlite", "libsql://demo-org.turso.io?authToken=s3cr3t"); got != "sqlite-demo-org.turso.io" {
+		t.Fatalf("adhocDisplayName(libsql) = %q, want sqlite-demo-org.turso.io", got)
 	}
 }
 
@@ -157,5 +181,47 @@ func TestResolveTargetSavedVsAdhoc(t *testing.T) {
 		if err := cmd.Execute(); err != nil {
 			t.Fatalf("%v failed: %v\n%s", args, err, out.String())
 		}
+	}
+}
+
+func TestDriverAliasNormalization(t *testing.T) {
+	dir := t.TempDir()
+	st := Store{Dir: dir, HistoryLimit: 100}
+
+	var out bytes.Buffer
+	cmd := NewCommand()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--config-dir", dir, "new", "maria", "--driver", "mariadb", "--dsn", "mariadb://user:pass@localhost:3306/app"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("new with alias failed: %v\n%s", err, out.String())
+	}
+
+	p, err := st.Get("maria")
+	if err != nil {
+		t.Fatalf("st.Get: %v", err)
+	}
+	if p.Driver != "mysql" {
+		t.Fatalf("stored driver = %q, want mysql", p.Driver)
+	}
+
+	out.Reset()
+	cmd = NewCommand()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--config-dir", dir, "ls", "--driver", "mariadb", "--format", "tsv"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("ls with alias failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "maria\tmysql") {
+		t.Fatalf("ls output = %q, want maria\\tmysql", out.String())
+	}
+
+	drv, norm, err := resolveAdhocDriver("opensearch://localhost:9200", "opensearch")
+	if err != nil {
+		t.Fatalf("resolveAdhocDriver: %v", err)
+	}
+	if drv != "elasticsearch" || norm != "http://localhost:9200" {
+		t.Fatalf("resolveAdhocDriver = (%q, %q), want (elasticsearch, http://localhost:9200)", drv, norm)
 	}
 }

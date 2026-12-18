@@ -73,6 +73,7 @@ func NewCommand() *cobra.Command {
 			if _, err := registry.Lookup(listDriver); err != nil {
 				return err
 			}
+			listDriver = registry.Canonical(listDriver)
 		}
 		s, err := store()
 		if err != nil {
@@ -197,7 +198,7 @@ func NewCommand() *cobra.Command {
 				}
 			}
 			if create || cmd.Flags().Changed("driver") {
-				p.Driver = driver
+				p.Driver = registry.Canonical(driver)
 			}
 			if cmd.Flags().Changed("dsn") {
 				p.DSN = dsn

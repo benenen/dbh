@@ -12,6 +12,7 @@ import (
 
 	"github.com/benenen/dbh/internal/database/proxy"
 	"github.com/benenen/dbh/internal/database/registry"
+	"github.com/benenen/dbh/internal/database/sqlite"
 	"github.com/gofrs/flock"
 )
 
@@ -165,7 +166,7 @@ func validate(p Profile) error {
 	if p.DSN == "" && p.DSNCmd == "" {
 		return errors.New("DSN or --dsn-cmd cannot be empty")
 	}
-	if len(p.Proxies) > 0 && p.Driver == "sqlite" {
+	if len(p.Proxies) > 0 && p.Driver == "sqlite" && !sqlite.IsRemoteURL(p.DSN) && !(p.DSN == "" && p.DSNCmd != "") {
 		return fmt.Errorf("proxies are not supported for %s", p.Driver)
 	}
 	for _, hop := range p.Proxies {

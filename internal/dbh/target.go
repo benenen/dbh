@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/benenen/dbh/internal/database/registry"
+	"github.com/benenen/dbh/internal/database/sqlite"
 )
 
 type adhocOptions struct {
@@ -80,6 +81,7 @@ func resolveAdhocDriver(dsn, explicitDriver string) (string, string, error) {
 		if _, err := registry.Lookup(explicitDriver); err != nil {
 			return "", "", err
 		}
+		explicitDriver = registry.Canonical(explicitDriver)
 		// Normalize URL forms when the user passes e.g. --driver mysql --dsn mysql://...
 		if driver, norm, ok, err := inferDriver(dsn); err == nil && ok && driver == explicitDriver {
 			return explicitDriver, norm, nil
@@ -101,6 +103,7 @@ func parseAdhocTarget(target, explicitDriver string) (driver, normDSN string, ok
 		if _, err := registry.Lookup(explicitDriver); err != nil {
 			return "", "", false, err
 		}
+		explicitDriver = registry.Canonical(explicitDriver)
 		if inferred, norm, matched, inferErr := inferDriver(target); inferErr == nil && matched && inferred == explicitDriver {
 			return explicitDriver, norm, true, nil
 		}
@@ -126,7 +129,9 @@ func inferDriver(target string) (driver, normDSN string, ok bool, err error) {
 		switch scheme {
 		case "postgres", "postgresql":
 			return "postgres", trimmed, true, nil
-		case "mysql":
+		case "cockroach", "cockroachdb", "timescaledb", "yugabyte", "yugabytedb", "greenplum", "neon", "questdb":
+			return "postgres", "postgres://" + rest, true, nil
+		case "mysql", "mariadb", "tidb", "doris", "starrocks", "oceanbase", "singlestore":
 			norm, err := mysqlURLToDSN(trimmed)
 			if err != nil {
 				return "", "", false, err
@@ -137,6 +142,8 @@ func inferDriver(target string) (driver, normDSN string, ok bool, err error) {
 				return "", "", false, fmt.Errorf("sqlite URL must include a database path (or :memory: for in-memory)")
 			}
 			return "sqlite", rest, true, nil
+		case "libsql", "libsql+https", "libsql+http":
+			return "sqlite", trimmed, true, nil
 		case "sqlserver":
 			return "mssql", trimmed, true, nil
 		case "mssql":
@@ -145,14 +152,32 @@ func inferDriver(target string) (driver, normDSN string, ok bool, err error) {
 			return "oracle", trimmed, true, nil
 		case "trino":
 			return "trino", trimmed, true, nil
-		case "dm":
-			return "dm", trimmed, true, nil
+		case "presto":
+			return "trino", "trino://" + rest, true, nil
 		case "mongodb", "mongodb+srv":
 			return "mongo", trimmed, true, nil
 		case "clickhouse":
 			return "clickhouse", trimmed, true, nil
+		case "dm":
+			return "dm", trimmed, true, nil
 		case "redis", "rediss", "redis+cluster", "rediss+cluster", "redis+sentinel", "rediss+sentinel":
 			return "redis", trimmed, true, nil
+		case "valkey", "dragonfly", "keydb", "garnet":
+			return "redis", "redis://" + rest, true, nil
+		case "valkeys":
+			return "redis", "rediss://" + rest, true, nil
+		case "valkey+cluster":
+			return "redis", "redis+cluster://" + rest, true, nil
+		case "valkeys+cluster":
+			return "redis", "rediss+cluster://" + rest, true, nil
+		case "valkey+sentinel":
+			return "redis", "redis+sentinel://" + rest, true, nil
+		case "valkeys+sentinel":
+			return "redis", "rediss+sentinel://" + rest, true, nil
+		case "elasticsearch", "es", "opensearch":
+			return "elasticsearch", "http://" + rest, true, nil
+		case "elasticsearch+https", "es+https", "opensearch+https", "elastics", "opensearchs":
+			return "elasticsearch", "https://" + rest, true, nil
 		case "cassandra":
 			return "cassandra", trimmed, true, nil
 		case "scylla":
@@ -196,7 +221,11 @@ func inferDriver(target string) (driver, normDSN string, ok bool, err error) {
 func mysqlURLToDSN(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid mysql:// URL")
+		scheme := "mysql"
+		if u != nil && u.Scheme != "" {
+			scheme = u.Scheme
+		}
+		return "", fmt.Errorf("invalid %s:// URL", scheme)
 	}
 	host := u.Hostname()
 	port := u.Port()
@@ -227,6 +256,12 @@ func adhocDisplayName(driver, dsn string) string {
 	var raw string
 	switch driver {
 	case "sqlite", "bbolt":
+		if driver == "sqlite" && sqlite.IsRemoteURL(dsn) {
+			if u, err := url.Parse(dsn); err == nil && u.Hostname() != "" {
+				raw = u.Hostname()
+			}
+			break
+		}
 		pathPart := strings.TrimPrefix(dsn, "bbolt://")
 		if q := strings.IndexByte(pathPart, '?'); q >= 0 {
 			pathPart = pathPart[:q]
